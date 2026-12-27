@@ -11,7 +11,12 @@ trap 'echo "✗ نصب در خط $LINENO متوقف شد: $BASH_COMMAND" >&2' ER
 export DEBIAN_FRONTEND=noninteractive
 
 REPO="${SAITOR_REPO:-RS01RS/saitor}"
-REF="${SAITOR_REF:-main}"
+REF="${SAITOR_REF:-}"
+# Use the exact latest commit: jsDelivr caches @main for hours, but @<commit> is always fresh.
+if [ -z "$REF" ]; then
+  REF=$(curl -fs -m 8 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null | grep -oE '^[0-9a-f]{40}$' || true)
+  [ -n "$REF" ] || REF=main
+fi
 MIRRORS=("https://cdn.jsdelivr.net/gh/$REPO@$REF" "https://fastly.jsdelivr.net/gh/$REPO@$REF" "https://raw.githubusercontent.com/$REPO/$REF")
 [ -n "${SAITOR_BASE:-}" ] && MIRRORS=("$SAITOR_BASE") # testing / own mirror
 APP=/opt/saitor
@@ -42,6 +47,7 @@ echo "   نصب سرور سایتور   ·   IP عمومی: $PUBIP   (داخلی
 else
 echo "   نصب سرور سایتور   ·   IP این سرور: $IP"
 fi
+[ "$REF" != main ] && echo "   نسخه‌ی مخزن: ${REF:0:7}"
 echo "=============================================="
 
 UPDATE=0
@@ -450,9 +456,15 @@ ok "پورت SSH باز ماند: $(echo $SSHP | tr ' ' ',')"
 ufw allow 80/tcp >/dev/null 2>&1 || true
 ufw allow 443/tcp >/dev/null 2>&1 || true
 ufw --force enable >/dev/null 2>&1 || true
-cat > /usr/local/bin/saitor-update <<EOF
+cat > /usr/local/bin/saitor-update <<'EOF'
 #!/bin/sh
-curl -fsSL ${MIRRORS[0]}/setup.sh | sudo bash
+# Update to the newest version. Asks GitHub for the latest commit so a stale CDN cache can't serve an old installer.
+REPO=RS01RS/saitor
+SHA=$(curl -fs -m 8 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null | grep -oE '^[0-9a-f]{40}$' || true)
+for u in ${SHA:+https://cdn.jsdelivr.net/gh/$REPO@$SHA/setup.sh https://fastly.jsdelivr.net/gh/$REPO@$SHA/setup.sh https://raw.githubusercontent.com/$REPO/$SHA/setup.sh} https://raw.githubusercontent.com/$REPO/main/setup.sh https://cdn.jsdelivr.net/gh/$REPO@main/setup.sh; do
+  S=$(curl -fsSL -m 60 "$u" 2>/dev/null) && [ -n "$S" ] && { printf '%s\n' "$S" | sudo SAITOR_REF="${SHA:-}" bash; exit $?; }
+done
+echo "دریافت نصب‌کننده انجام نشد. اینترنت سرور را بررسی کنید."; exit 1
 EOF
 cat > /usr/local/bin/saitor-set <<'EOF'
 #!/usr/bin/env bash

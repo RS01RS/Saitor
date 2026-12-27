@@ -250,7 +250,12 @@ SITE=$(val SITE_DOMAIN); MORE=$(val REDIRECT_DOMAINS); EMAIL=$(val CERT_EMAIL)
 IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src")print $(i+1)}' | head -1)
 PUBIP=${SAITOR_PUBLIC_IP:-$(curl -fs4 -m 8 https://api.ipify.org 2>/dev/null || true)}
 
-points(){ local a; a=$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u); [ -n "$a" ] || return 1; echo "$a" | grep -qx "${IP:-x}" && return 0; [ -n "$PUBIP" ] && echo "$a" | grep -qx "$PUBIP"; }
+PROBE=saitor-probe-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+direct(){ local a; a=$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u); [ -n "$a" ] || return 1; echo "$a" | grep -qx "${IP:-x}" && return 0; [ -n "$PUBIP" ] && echo "$a" | grep -qx "$PUBIP"; }
+# Behind a CDN (ArvanCloud cloud icon on) the name shows the CDN's IP; ask for a file through it instead.
+via_cdn(){ getent ahostsv4 "$1" >/dev/null 2>&1 || return 1; [ "$(curl -fs -m 10 "http://$1/.well-known/acme-challenge/$PROBE" 2>/dev/null)" = "$PROBE" ]; }
+points(){ direct "$1" && return 0; if via_cdn "$1"; then CDN_SEEN="$CDN_SEEN $1"; return 0; fi; return 1; }
+CDN_SEEN=""
 www(){ for d in "$@"; do echo "$d"; case "$d" in www.*|*.*.*) ;; *) echo "www.$d" ;; esac; done; }
 have(){ [ -f "$LE/$1/fullchain.pem" ]; }
 cert_names(){ openssl x509 -in "$LE/$1/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[^, ]*' | cut -d: -f2 | sort; }
@@ -273,11 +278,32 @@ cert(){ # cert NAME domain...
 }
 
 ACME='location ^~ /.well-known/acme-challenge/ { root /var/www/acme; default_type text/plain; }'
-HDR='proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto $scheme;'
+# X-Forwarded-For is the one real client address (nginx takes it from the CDN only when the
+# request comes from a CDN address), so visitors can't fake it and rate limits see real people.
+HDR='proxy_set_header Host $host; proxy_set_header X-Forwarded-For $remote_addr; proxy_set_header X-Forwarded-Proto $saitor_proto;'
 PROXY="location / { proxy_pass http://127.0.0.1:8080; $HDR proxy_read_timeout 330s; }"
 SSLP='ssl_protocols TLSv1.2 TLSv1.3; ssl_session_cache shared:SSL:10m; ssl_session_timeout 1d; add_header Strict-Transport-Security "max-age=31536000" always;'
 # The website is plain files; the health-check page, referral links and the API also answer on it.
 SITEB="root /var/www/saitor-site; index index.html; location / { try_files \$uri \$uri/ \$uri.html /index.html; } location ~ ^/(r/|check|v1/|health) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /download/ { types { application/vnd.android.package-archive apk; } add_header Cache-Control \"no-cache\"; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
+# CDN addresses we trust for the real client IP: ArvanCloud's published list (fetched when the
+# server can reach it), else the built-in copy. Extra ranges: SAITOR_CDN_IPS="1.2.3.0/24 ...".
+CDNF=/etc/nginx/conf.d/saitor-cdn.conf
+ARVAN_IPS="185.143.232.0/22 185.215.232.0/22 94.101.182.0/27 37.32.16.0/27 37.32.17.0/27 37.32.18.0/27 37.32.19.0/27 188.229.116.16/29 2.144.3.128/28 89.45.48.64/28 83.123.255.56/31 164.138.128.28/31 94.182.182.28/30 2.146.0.0/28"
+cdn_conf(){
+  local got list r
+  got=$(curl -fs -m 10 https://www.arvancloud.ir/fa/ips.txt 2>/dev/null | tr -d '\r' | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' || true)
+  list=$(printf '%s\n' $ARVAN_IPS $got ${SAITOR_CDN_IPS:-} | sort -u)
+  {
+    echo "# made by saitor-web: real client IP behind ArvanCloud (or another CDN in SAITOR_CDN_IPS)"
+    for r in $list; do echo "set_real_ip_from $r;"; done
+    echo "real_ip_header X-Forwarded-For; real_ip_recursive on;"
+    echo "geo \$realip_remote_addr \$saitor_cdn { default 0;"; for r in $list; do echo "  $r 1;"; done; echo "}"
+    echo "map \"\$saitor_cdn:\$http_x_forwarded_proto\" \$saitor_proto { default \$scheme; \"1:https\" https; }"
+  } > "$CDNF"
+}
+# Same-host http->https redirect, except for requests coming through the CDN (it may talk to us
+# over plain http while the visitor uses https; redirecting those would loop).
+TOHTTPS='set $saitor_go $saitor_cdn; if ($uri ~ ^/\.well-known/acme-challenge/) { set $saitor_go 1; }'
 ssl(){ echo "ssl_certificate $LE/$1/fullchain.pem; ssl_certificate_key $LE/$1/privkey.pem; $SSLP"; }
 
 write(){
@@ -286,7 +312,7 @@ write(){
     echo "server { listen 80 default_server; server_name _; client_max_body_size 4m; $ACME $PROXY }"
     if [ -n "$API" ]; then
       if have api; then
-        echo "server { listen 80; server_name $API; $ACME location / { return 301 https://\$host\$request_uri; } }"
+        echo "server { listen 80; server_name $API; client_max_body_size 4m; $TOHTTPS if (\$saitor_go = 0) { return 301 https://\$host\$request_uri; } $ACME $PROXY }"
         echo "server { listen 443 ssl; http2 on; server_name $API; $(ssl api) client_max_body_size 4m; $PROXY }"
       else
         echo "server { listen 80; server_name $API; client_max_body_size 4m; $ACME $PROXY }"
@@ -297,7 +323,8 @@ write(){
       sn=$(www $SITE | xargs)
       for d in $sn; do [ "$d" = "$SITE" ] || others="$others $d"; done
       if have site; then
-        echo "server { listen 80; server_name $sn; $ACME location / { return 301 https://$SITE\$request_uri; } }"
+        echo "server { listen 80; server_name $SITE; $TOHTTPS if (\$saitor_go = 0) { return 301 https://$SITE\$request_uri; } $ACME $SITEB }"
+        [ -n "$others" ] && echo "server { listen 80; server_name$others; $ACME location / { return 301 https://$SITE\$request_uri; } }"
         [ -n "$others" ] && echo "server { listen 443 ssl; http2 on; server_name$others; $(ssl site) return 301 https://$SITE\$request_uri; }"
         echo "server { listen 443 ssl; http2 on; server_name $SITE; $(ssl site) $SITEB }"
       else
@@ -327,8 +354,11 @@ write(){
   fi
 }
 
-mkdir -p /var/www/acme /var/www/saitor-site
+mkdir -p /var/www/acme/.well-known/acme-challenge /var/www/saitor-site
+cdn_conf
 write || exit 1
+echo "$PROBE" > "/var/www/acme/.well-known/acme-challenge/$PROBE"
+trap 'rm -f "/var/www/acme/.well-known/acme-challenge/$PROBE"' EXIT
 if [ "${SAITOR_NO_CERT:-}" != 1 ]; then
   command -v certbot >/dev/null || apt-get install -y -qq certbot >/dev/null 2>&1 || true
   if command -v certbot >/dev/null; then
@@ -342,6 +372,10 @@ if [ "${SAITOR_NO_CERT:-}" != 1 ]; then
   else
     echo "! certbot نصب نیست؛ سایت فعلاً بدون SSL است."
   fi
+fi
+if [ -n "$CDN_SEEN" ]; then
+  echo "! این دامنه‌ها از پشت CDN (مثل ابر آروان) به این سرور می‌رسند:$(printf ' %s' $CDN_SEEN | tr ' ' '\n' | sort -u | xargs)"
+  echo "  IP واقعی بازدیدکننده‌ها از سرصفحه‌ی آروان خوانده می‌شود. در پنل آروان «پروتکل اتصال به سرور اصلی» را HTTP یا HTTPS بگذارید (هر دو کار می‌کند)."
 fi
 echo "دامنه‌ها:"
 [ -n "$API" ] && echo "  سرور برنامه:  $(have api && echo https || echo http)://$API"

@@ -6,6 +6,8 @@
 # بدون Docker و بدون npm کار می‌کند (هر دو از ایران مشکل دارند): Node و همه‌ی
 # کتابخانه‌ها داخل بسته‌ی آماده هستند و بقیه از مخزن‌های apt خود اوبونتو می‌آید.
 set -euo pipefail
+# never exit without saying where (a silent exit is impossible to debug over the phone)
+trap 'echo "✗ نصب در خط $LINENO متوقف شد: $BASH_COMMAND" >&2' ERR
 export DEBIAN_FRONTEND=noninteractive
 
 REPO="${SAITOR_REPO:-RS01RS/saitor}"
@@ -27,10 +29,10 @@ asks(){ local v=""; { printf '\033[1m%s:\033[0m ' "$1" > "$TTY"; } 2>/dev/null &
 [ "$(id -u)" = 0 ] || die "با sudo اجرا کنید (یا با کاربر root)."
 grep -qi ubuntu /etc/os-release || warn "این اسکریپت برای Ubuntu نوشته شده؛ ادامه می‌دهیم."
 [ "$(uname -m)" = x86_64 ] || die "فقط سرورهای 64 بیتی معمولی (x86_64) پشتیبانی می‌شوند."
-IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src")print $(i+1)}' | head -1); [ -n "$IP" ] || IP=$(hostname -I | awk '{print $1}')
+IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src")print $(i+1)}' | head -1 || true); [ -n "$IP" ] || IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 isip(){ printf '%s' "$1" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; }
 PUBIP="${SAITOR_PUBLIC_IP:-}"
-for u in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do isip "$PUBIP" && break; PUBIP=$(curl -fs4 -m 6 "$u" 2>/dev/null | tr -d '[:space:]'); done
+for u in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do isip "$PUBIP" && break; PUBIP=$(curl -fs4 -m 6 "$u" 2>/dev/null | tr -d '[:space:]' || true); done
 isip "$PUBIP" || PUBIP=$IP
 NAT=0; [ "$PUBIP" != "$IP" ] && NAT=1
 
@@ -269,7 +271,7 @@ API=$(val PUBLIC_URL | sed -nE 's#^https?://([a-z0-9.-]+\.[a-z]{2,}).*#\1#p')
 SITE=$(val SITE_DOMAIN); MORE=$(val REDIRECT_DOMAINS); EMAIL=$(val CERT_EMAIL)
 IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src")print $(i+1)}' | head -1)
 PUBIP="${SAITOR_PUBLIC_IP:-}"
-for u in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do printf '%s' "$PUBIP" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && break; PUBIP=$(curl -fs4 -m 6 "$u" 2>/dev/null | tr -d '[:space:]'); done
+for u in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do printf '%s' "$PUBIP" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && break; PUBIP=$(curl -fs4 -m 6 "$u" 2>/dev/null | tr -d '[:space:]' || true); done
 
 PROBE=saitor-probe-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 direct(){ local a; a=$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u); [ -n "$a" ] || return 1; echo "$a" | grep -qx "${IP:-x}" && return 0; [ -n "$PUBIP" ] && echo "$a" | grep -qx "$PUBIP"; }

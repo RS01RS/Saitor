@@ -1,3 +1,3 @@
-version 1.4.1
-file saitor-site.zip b84772986d8026165888a4a3ead0f7d32a990402b2ecb864ba62eb0750bfbcdf
-file saitor.apk 63cc53007b22e41bfbc8185186c0f961e4c9f1256f80504b61a3243ae0439a45
+version 1.6
+file saitor-site.zip 9f76e76ca188c4b7e447c4a05e37ba4593fb9ef03779c5cd573af9190aab3332
+file saitor.apk 5fe9a8af0e99ca01eb148f7170f57ddcec56b02311e6594c0b367ab7ff291c64

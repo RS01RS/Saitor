@@ -317,7 +317,7 @@ HDR='proxy_set_header Host $host; proxy_set_header X-Forwarded-For $remote_addr;
 PROXY="location / { proxy_pass http://127.0.0.1:8080; $HDR proxy_read_timeout 330s; }"
 SSLP='ssl_protocols TLSv1.2 TLSv1.3; ssl_session_cache shared:SSL:10m; ssl_session_timeout 1d; add_header Strict-Transport-Security "max-age=31536000" always;'
 # The website is plain files; the health-check page, referral links and the API also answer on it.
-SITEB="root /var/www/saitor-site; index index.html; location / { try_files \$uri \$uri/ \$uri.html /index.html; } location ~ ^/(r/|check|v1/|health) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /download/ { types { application/vnd.android.package-archive apk; } add_header Cache-Control \"no-cache\"; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
+SITEB="root /var/www/saitor-site; index index.html; absolute_redirect off; location ^~ /account { try_files \$uri \$uri/index.html /account/index.html; } location / { try_files \$uri \$uri/ \$uri.html /index.html; } location ~ ^/(r/|check|v1/|health) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /download/ { types { application/vnd.android.package-archive apk; } add_header Cache-Control \"no-cache\"; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
 # CDN addresses we trust for the real client IP: ArvanCloud's published list (fetched when the
 # server can reach it), else the built-in copy. Extra ranges: SAITOR_CDN_IPS="1.2.3.0/24 ...".
 CDNF=/etc/nginx/conf.d/saitor-cdn.conf

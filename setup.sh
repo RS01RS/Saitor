@@ -79,8 +79,18 @@ fi
 
 # ---------- 1. packages ----------
 say "۱/۷ نصب بسته‌ها از مخزن اوبونتو (چند دقیقه)"
+export DEBIAN_FRONTEND=noninteractive
+# wait for automatic updates that may hold the package lock
+for i in $(seq 1 60); do fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1 || break; [ "$i" = 1 ] && echo "منتظر تمام شدن به‌روزرسانی خودکار اوبونتو..."; sleep 5; done
+# finish a package install that was cut off earlier (e.g. Ctrl+C)
+dpkg --configure -a >/dev/null 2>&1 || true
+apt-get -f install -y -qq >/dev/null 2>&1 || true
 apt-get update -qq || warn "به‌روزرسانی فهرست بسته‌ها کامل نشد؛ ادامه می‌دهیم."
-apt-get install -y -qq postgresql nginx curl ca-certificates openssl xz-utils ufw cron >/dev/null
+PKGS="postgresql nginx curl ca-certificates openssl xz-utils ufw cron psmisc"
+if ! apt-get install -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $PKGS >/tmp/saitor-apt.log 2>&1; then
+  dpkg --configure -a >/dev/null 2>&1 || true
+  apt-get install -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $PKGS >/tmp/saitor-apt.log 2>&1 || { tail -15 /tmp/saitor-apt.log; die "نصب بسته‌ها کامل نشد. همین دستور نصب را دوباره بزنید."; }
+fi
 apt-get install -y -qq certbot >/dev/null 2>&1 || warn "certbot نصب نشد؛ بعداً دوباره اجرا کنید."
 ok "بسته‌ها"
 
@@ -428,7 +438,13 @@ chmod 755 /usr/local/bin/saitor-web /usr/local/bin/saitor-domains
 
 # ---------- 7. firewall + helpers ----------
 say "۷/۷ دیوار آتش و ابزارهای کمکی"
-ufw allow 22/tcp >/dev/null 2>&1 || true
+# Open every port SSH really listens on before turning the firewall on, so the session can't be locked out.
+SSHP=$( { sshd -T 2>/dev/null | awk '$1=="port"{print $2}'; \
+  ss -Htlnp 2>/dev/null | awk '/"sshd"/{n=split($4,a,":"); print a[n]}'; \
+  ss -Htnp state established 2>/dev/null | awk '/"sshd/{n=split($3,a,":"); print a[n]}'; \
+  [ -n "${SSH_CONNECTION:-}" ] && echo "$SSH_CONNECTION" | awk '{print $4}'; echo 22; } | grep -E '^[0-9]+$' | sort -un)
+for p in $SSHP; do ufw allow "$p"/tcp >/dev/null 2>&1 || true; done
+ok "پورت SSH باز ماند: $(echo $SSHP | tr ' ' ',')"
 ufw allow 80/tcp >/dev/null 2>&1 || true
 ufw allow 443/tcp >/dev/null 2>&1 || true
 ufw --force enable >/dev/null 2>&1 || true

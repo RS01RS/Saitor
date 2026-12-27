@@ -9,3 +9,10 @@ Install on Ubuntu 22.04 / 24.04 (x86_64):
 
 The installer asks for the package password once and keeps it on the server
 (root only) for later updates (`sudo saitor-update`).
+
+Also here: `site/` holds the public Saitor website and the Android app for download
+(installed to /var/www/saitor-site, the app at /download/saitor.apk).
+
+Domains (asked on first install; change later with `sudo saitor-domains`):
+api.saitor.ir for the app server, saitor.ir for the website, siteor.ir redirected to it.
+SSL certificates: `sudo saitor-web` (run again once the domains point to the server).

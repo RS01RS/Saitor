@@ -1,0 +1,3 @@
+version 1.0
+file saitor-site.zip 410de3f0a7811e818bef8abfddad0f53f4a98b2b60994cebdeb548b7ef8bdada
+file saitor.apk 23ce718469c675e477aed130e2fae08007a481191062f59fe0739ab986e00510

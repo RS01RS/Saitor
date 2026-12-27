@@ -46,10 +46,13 @@ if [ "$UPDATE" = 1 ]; then
 else
   echo
   echo "چند سؤال کوتاه (هر جا نمی‌دانید، فقط Enter بزنید):"
-  DOMAIN=$(ask "آدرس سرور (مثلاً api.saitor.ir؛ اگر هنوز دامنه ندارید Enter)" "")
-  DOMAIN=$(printf '%s' "$DOMAIN" | sed -E 's#^https?://##; s#/.*$##' | tr 'A-Z' 'a-z')
+  clean(){ printf '%s' "$1" | sed -E 's#https?://##g; s#/[^ ,]*##g; s#,# #g' | tr 'A-Z' 'a-z' | xargs; }
+  DOMAIN=$(clean "${SAITOR_API_DOMAIN:-$(ask "آدرس سرور برنامه (پیشنهاد: api.saitor.ir؛ اگر هنوز دامنه ندارید Enter)" "")}")
+  SITE_DOMAIN=$(clean "${SAITOR_SITE_DOMAIN:-$(ask "دامنه‌ی سایت معرفی (پیشنهاد: saitor.ir؛ اگر ندارید Enter)" "")}")
+  REDIRECT_DOMAINS=""
+  if [ -n "$SITE_DOMAIN" ]; then REDIRECT_DOMAINS=$(clean "${SAITOR_REDIRECT_DOMAINS:-$(ask "دامنه‌های دیگری که باید به $SITE_DOMAIN بروند (مثلاً siteor.ir؛ اگر ندارید Enter)" "")}"); fi
   EMAIL=""
-  [ -n "$DOMAIN" ] && EMAIL=$(ask "ایمیل برای گواهی SSL (اختیاری)" "")
+  if [ -n "$DOMAIN$SITE_DOMAIN" ]; then EMAIL=$(clean "${SAITOR_CERT_EMAIL:-$(ask "ایمیل برای گواهی SSL (اختیاری)" "")}"); fi
   STAFF=$(ask "شماره‌ی موبایل پشتیبانی/مدیر (مثلاً 09121234567؛ چند شماره را با , جدا کنید)" "")
   echo "پنل پیامک برای کد ورود: 1) کاوه‌نگار  2) sms.ir  3) فعلاً ندارم"
   P=$(ask "شماره‌ی گزینه" "3")
@@ -68,7 +71,7 @@ fi
 say "۱/۷ نصب بسته‌ها از مخزن اوبونتو (چند دقیقه)"
 apt-get update -qq || warn "به‌روزرسانی فهرست بسته‌ها کامل نشد؛ ادامه می‌دهیم."
 apt-get install -y -qq postgresql nginx curl ca-certificates openssl xz-utils ufw cron >/dev/null
-if [ -n "${DOMAIN:-}" ] || [ "$UPDATE" = 1 ]; then apt-get install -y -qq certbot python3-certbot-nginx >/dev/null 2>&1 || warn "certbot نصب نشد؛ بعداً دوباره اجرا کنید."; fi
+apt-get install -y -qq certbot >/dev/null 2>&1 || warn "certbot نصب نشد؛ بعداً دوباره اجرا کنید."
 ok "بسته‌ها"
 
 # ---------- 2. download the ready package ----------
@@ -148,6 +151,9 @@ SMS_TEMPLATE=$SMS_TPL
 MAIL_PROVIDER=console
 TRIAL_DAYS=14
 UPTIME_EVERY_MIN=5
+SITE_DOMAIN=$SITE_DOMAIN
+REDIRECT_DOMAINS=$REDIRECT_DOMAINS
+CERT_EMAIL=$EMAIL
 EOF
   umask 022
   chown saitor:saitor "$ENVF"; chmod 600 "$ENVF"
@@ -201,34 +207,175 @@ else
 fi
 
 # ---------- 6. web server + SSL ----------
-say "۶/۷ تنظیم nginx و گواهی SSL"
-NAME="${DOMAIN:-_}"
-cat > /etc/nginx/sites-available/saitor <<EOF
-server {
-  listen 80 default_server;
-  server_name $NAME;
-  client_max_body_size 4m;
-  location / {
-    proxy_pass http://127.0.0.1:8080;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_read_timeout 330s;
-  }
-}
-EOF
-ln -sf /etc/nginx/sites-available/saitor /etc/nginx/sites-enabled/saitor
-rm -f /etc/nginx/sites-enabled/default
-nginx -t >/dev/null 2>&1 && systemctl reload nginx || { systemctl restart nginx || die "nginx روشن نشد."; }
-if [ -n "${DOMAIN:-}" ] && [ ! -d "/etc/letsencrypt/live/$DOMAIN" ]; then
-  if getent hosts "$DOMAIN" | grep -q "$IP"; then
-    if [ -n "${EMAIL:-}" ]; then CB=(-m "$EMAIL"); else CB=(--register-unsafely-without-email); fi
-    certbot --nginx -n --agree-tos --redirect -d "$DOMAIN" "${CB[@]}" >/dev/null 2>&1 \
-      && ok "گواهی SSL گرفته شد" || warn "گرفتن گواهی SSL انجام نشد. بعداً همین دستور را دوباره اجرا کنید."
-  else
-    warn "دامنه‌ی $DOMAIN هنوز به IP $IP اشاره نمی‌کند. رکورد A دامنه را روی این IP بگذارید و چند دقیقه بعد همین دستور را دوباره اجرا کنید."
+say "۶/۷ تنظیم nginx، دامنه‌ها و گواهی SSL"
+mkdir -p /var/www/acme /var/www/saitor-site
+[ -f /var/www/saitor-site/index.html ] || cat > /var/www/saitor-site/index.html <<'SAITOR_HTML_END'
+<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>سایتور</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:Vazirmatn,Tahoma,sans-serif;background:linear-gradient(135deg,#6338e8,#4d4cf0 50%,#087bff);color:#fff;text-align:center}h1{font-size:44px;margin:0}p{opacity:.9}</style></head>
+<body><div><h1>سایتور</h1><p>ویرایش هوشمند، مدیریت حرفه‌ای</p><p>به‌زودی</p></div></body></html>
+SAITOR_HTML_END
+# website + app download (public files, from the same mirrors as the package)
+if fetch "site/manifest.txt" "$TMP/site-manifest.txt"; then
+  SITE_OK=1
+  while read -r kind name sum; do
+    [ "$kind" = file ] || continue
+    if ! fetch "site/$name" "$TMP/$name" || ! echo "$sum  $TMP/$name" | sha256sum -c --status; then SITE_OK=0; warn "فایل $name سایت دریافت نشد؛ بعداً sudo saitor-update را بزنید."; fi
+  done < "$TMP/site-manifest.txt"
+  if [ "$SITE_OK" = 1 ] && [ -f "$TMP/saitor-site.zip" ]; then
+    rm -rf /var/www/saitor-site.new && mkdir -p /var/www/saitor-site.new/download
+    python3 -m zipfile -e "$TMP/saitor-site.zip" /var/www/saitor-site.new/ \
+      && { [ -f "$TMP/saitor.apk" ] && cp "$TMP/saitor.apk" /var/www/saitor-site.new/download/saitor.apk || true; } \
+      && rm -rf /var/www/saitor-site.old && { [ -d /var/www/saitor-site ] && mv /var/www/saitor-site /var/www/saitor-site.old || true; } \
+      && mv /var/www/saitor-site.new /var/www/saitor-site && rm -rf /var/www/saitor-site.old \
+      && chmod -R a+rX /var/www/saitor-site && ok "سایت معرفی نسخه‌ی $(awk '$1=="version"{print $2}' "$TMP/site-manifest.txt") گذاشته شد"
   fi
 fi
+cat > /usr/local/bin/saitor-web <<'SAITOR_WEB_END'
+#!/usr/bin/env bash
+# nginx + SSL for the Saitor domains, from /opt/saitor/.env:
+#   PUBLIC_URL        app server, e.g. https://api.saitor.ir
+#   SITE_DOMAIN       the website, e.g. saitor.ir (www. is added and sent to it)
+#   REDIRECT_DOMAINS  more domains sent to the website, e.g. siteor.ir
+#   CERT_EMAIL        optional, for Let's Encrypt
+# Safe to run again at any time. Each group gets its own certificate, so a domain that
+# does not point here yet can't block the others.
+set -u
+[ "$(id -u)" = 0 ] || { echo "با sudo اجرا کنید"; exit 1; }
+F=/opt/saitor/.env
+C=/etc/nginx/sites-available/saitor
+LE=${SAITOR_LE_DIR:-/etc/letsencrypt/live}
+val(){ grep -E "^$1=" "$F" 2>/dev/null | tail -1 | cut -d= -f2-; }
+API=$(val PUBLIC_URL | sed -nE 's#^https?://([a-z0-9.-]+\.[a-z]{2,}).*#\1#p')
+SITE=$(val SITE_DOMAIN); MORE=$(val REDIRECT_DOMAINS); EMAIL=$(val CERT_EMAIL)
+IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src")print $(i+1)}' | head -1)
+PUBIP=${SAITOR_PUBLIC_IP:-$(curl -fs4 -m 8 https://api.ipify.org 2>/dev/null || true)}
+
+points(){ local a; a=$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u); [ -n "$a" ] || return 1; echo "$a" | grep -qx "${IP:-x}" && return 0; [ -n "$PUBIP" ] && echo "$a" | grep -qx "$PUBIP"; }
+www(){ for d in "$@"; do echo "$d"; case "$d" in www.*|*.*.*) ;; *) echo "www.$d" ;; esac; done; }
+have(){ [ -f "$LE/$1/fullchain.pem" ]; }
+cert_names(){ openssl x509 -in "$LE/$1/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[^, ]*' | cut -d: -f2 | sort; }
+
+cert(){ # cert NAME domain...
+  local n=$1; shift
+  local ok="" miss=""
+  for d in "$@"; do if points "$d"; then ok="$ok $d"; else miss="$miss $d"; fi; done
+  [ -n "$miss" ] && echo "! این دامنه‌ها هنوز به IP این سرور (${PUBIP:-$IP}) اشاره نمی‌کنند و فعلاً بدون SSL می‌مانند:$miss"
+  [ -n "$ok" ] || return 0
+  if have "$n" && [ -z "$(comm -13 <(cert_names "$n") <(printf '%s\n' $ok | sort))" ]; then return 0; fi
+  local args=()
+  for d in $ok; do args+=(-d "$d"); done
+  if [ -n "$EMAIL" ]; then args+=(-m "$EMAIL"); else args+=(--register-unsafely-without-email); fi
+  if certbot certonly --webroot -w /var/www/acme -n --agree-tos --cert-name "$n" --expand "${args[@]}" >/tmp/saitor-certbot.log 2>&1; then
+    echo "✓ گواهی SSL گرفته شد برای:$ok"
+  else
+    echo "! گرفتن گواهی برای$ok انجام نشد. چند دقیقه بعد sudo saitor-web را دوباره بزنید. (جزئیات: /tmp/saitor-certbot.log)"
+  fi
+}
+
+ACME='location ^~ /.well-known/acme-challenge/ { root /var/www/acme; default_type text/plain; }'
+HDR='proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto $scheme;'
+PROXY="location / { proxy_pass http://127.0.0.1:8080; $HDR proxy_read_timeout 330s; }"
+SSLP='ssl_protocols TLSv1.2 TLSv1.3; ssl_session_cache shared:SSL:10m; ssl_session_timeout 1d; add_header Strict-Transport-Security "max-age=31536000" always;'
+# The website is plain files; the health-check page, referral links and the API also answer on it.
+SITEB="root /var/www/saitor-site; index index.html; location / { try_files \$uri \$uri/ \$uri.html /index.html; } location ~ ^/(r/|check|v1/|health) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /download/ { types { application/vnd.android.package-archive apk; } add_header Cache-Control \"no-cache\"; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
+ssl(){ echo "ssl_certificate $LE/$1/fullchain.pem; ssl_certificate_key $LE/$1/privkey.pem; $SSLP"; }
+
+write(){
+  {
+    echo "# made by saitor-web; after changing domains run: sudo saitor-domains"
+    echo "server { listen 80 default_server; server_name _; client_max_body_size 4m; $ACME $PROXY }"
+    if [ -n "$API" ]; then
+      if have api; then
+        echo "server { listen 80; server_name $API; $ACME location / { return 301 https://\$host\$request_uri; } }"
+        echo "server { listen 443 ssl; http2 on; server_name $API; $(ssl api) client_max_body_size 4m; $PROXY }"
+      else
+        echo "server { listen 80; server_name $API; client_max_body_size 4m; $ACME $PROXY }"
+      fi
+    fi
+    if [ -n "$SITE" ]; then
+      local sn others=""
+      sn=$(www $SITE | xargs)
+      for d in $sn; do [ "$d" = "$SITE" ] || others="$others $d"; done
+      if have site; then
+        echo "server { listen 80; server_name $sn; $ACME location / { return 301 https://$SITE\$request_uri; } }"
+        [ -n "$others" ] && echo "server { listen 443 ssl; http2 on; server_name$others; $(ssl site) return 301 https://$SITE\$request_uri; }"
+        echo "server { listen 443 ssl; http2 on; server_name $SITE; $(ssl site) $SITEB }"
+      else
+        echo "server { listen 80; server_name $sn; $ACME $SITEB }"
+      fi
+      if [ -n "$MORE" ]; then
+        local mn proto=http
+        mn=$(www $MORE | xargs)
+        have site && proto=https
+        echo "server { listen 80; server_name $mn; $ACME location / { return 301 $proto://$SITE\$request_uri; } }"
+        have more && echo "server { listen 443 ssl; http2 on; server_name $mn; $(ssl more) return 301 https://$SITE\$request_uri; }"
+      fi
+    fi
+  } > "$C.new"
+  # nginx before 1.25 does not know "http2 on"
+  if nginx -v 2>&1 | grep -qE 'nginx/1\.([0-9]|1[0-9]|2[0-4])\.'; then sed -i 's/listen 443 ssl; http2 on;/listen 443 ssl http2;/g' "$C.new"; fi
+  [ -f "$C" ] && cp -f "$C" "$C.bak"
+  mv "$C.new" "$C"
+  ln -sf "$C" /etc/nginx/sites-enabled/saitor
+  rm -f /etc/nginx/sites-enabled/default
+  if nginx -t >/tmp/saitor-nginx.log 2>&1; then
+    systemctl reload nginx 2>/dev/null || systemctl restart nginx
+  else
+    echo "! تنظیم nginx خطا داشت و نسخه‌ی قبلی برگشت:"; cat /tmp/saitor-nginx.log
+    [ -f "$C.bak" ] && mv -f "$C.bak" "$C" && systemctl reload nginx
+    return 1
+  fi
+}
+
+mkdir -p /var/www/acme /var/www/saitor-site
+write || exit 1
+if [ "${SAITOR_NO_CERT:-}" != 1 ]; then
+  command -v certbot >/dev/null || apt-get install -y -qq certbot >/dev/null 2>&1 || true
+  if command -v certbot >/dev/null; then
+    [ -n "$API" ] && cert api "$API"
+    [ -n "$SITE" ] && cert site $(www $SITE)
+    [ -n "$SITE" ] && [ -n "$MORE" ] && cert more $(www $MORE)
+    mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+    printf '#!/bin/sh\nsystemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/saitor-nginx.sh
+    chmod 755 /etc/letsencrypt/renewal-hooks/deploy/saitor-nginx.sh
+    write
+  else
+    echo "! certbot نصب نیست؛ سایت فعلاً بدون SSL است."
+  fi
+fi
+echo "دامنه‌ها:"
+[ -n "$API" ] && echo "  سرور برنامه:  $(have api && echo https || echo http)://$API"
+[ -n "$SITE" ] && echo "  سایت:         $(have site && echo https || echo http)://$SITE"
+[ -n "$MORE" ] && echo "  هدایت به سایت: $MORE"
+[ -z "$API$SITE" ] && echo "  هنوز دامنه‌ای تنظیم نشده (سرور با IP کار می‌کند). برای گذاشتن دامنه: sudo saitor-domains"
+exit 0
+SAITOR_WEB_END
+cat > /usr/local/bin/saitor-domains <<'SAITOR_DOM_END'
+#!/usr/bin/env bash
+# Change the Saitor domains, then rebuild nginx and SSL:  sudo saitor-domains
+set -e
+[ "$(id -u)" = 0 ] || { echo "با sudo اجرا کنید"; exit 1; }
+F=/opt/saitor/.env
+val(){ grep -E "^$1=" "$F" | tail -1 | cut -d= -f2-; }
+clean(){ printf '%s' "$1" | sed -E 's#https?://##g; s#/[^ ,]*##g; s#,# #g' | tr 'A-Z' 'a-z' | xargs; }
+ask(){ local v; read -r -p "$1 [$2]: " v < /dev/tty || true; if [ "$v" = "-" ]; then v=""; elif [ -z "$v" ]; then v="$2"; fi; printf '%s' "$v"; }
+echo "هر جا همان قبلی درست است Enter بزنید؛ برای خالی کردن، یک خط تیره (-) بنویسید."
+CUR=$(val PUBLIC_URL | sed -nE 's#^https?://([a-z0-9.-]+\.[a-z]{2,}).*#\1#p')
+A=$(clean "$(ask 'سرور برنامه (مثلاً api.saitor.ir)' "$CUR")")
+S=$(clean "$(ask 'سایت (مثلاً saitor.ir)' "$(val SITE_DOMAIN)")")
+R=$(clean "$(ask 'دامنه‌هایی که به سایت بروند (مثلاً siteor.ir)' "$(val REDIRECT_DOMAINS)")")
+E=$(clean "$(ask 'ایمیل گواهی SSL (اختیاری)' "$(val CERT_EMAIL)")")
+set_kv(){ grep -v "^$1=" "$F" > "$F.tmp" || true; printf '%s=%s\n' "$1" "$2" >> "$F.tmp"; mv "$F.tmp" "$F"; }
+if [ -n "$A" ]; then set_kv PUBLIC_URL "https://$A"; fi
+set_kv SITE_DOMAIN "$S"
+set_kv REDIRECT_DOMAINS "$R"
+set_kv CERT_EMAIL "$E"
+chown saitor:saitor "$F"; chmod 600 "$F"
+systemctl restart saitor
+/usr/local/bin/saitor-web
+SAITOR_DOM_END
+chmod 755 /usr/local/bin/saitor-web /usr/local/bin/saitor-domains
+/usr/local/bin/saitor-web || warn "تنظیم دامنه‌ها کامل نشد؛ بعداً sudo saitor-web را بزنید."
 
 # ---------- 7. firewall + helpers ----------
 say "۷/۷ دیوار آتش و ابزارهای کمکی"
@@ -268,7 +415,7 @@ EOF
 ok "آماده"
 
 ADDR=$(grep '^PUBLIC_URL=' "$ENVF" | cut -d= -f2-)
-[ -n "${DOMAIN:-}" ] && [ -d "/etc/letsencrypt/live/$DOMAIN" ] && ADDR="https://$DOMAIN"
+[ -f /etc/letsencrypt/live/api/fullchain.pem ] || ADDR=$(printf '%s' "$ADDR" | sed 's#^https://#http://#')
 echo
 echo "=============================================="
 echo " سرور سایتور نسخه‌ی $VERSION روشن است."
@@ -278,6 +425,8 @@ echo
 echo " دستورهای بعدی:"
 echo "   sudo saitor-status          وضعیت سرور"
 echo "   sudo saitor-update          به‌روزرسانی به نسخه‌ی تازه"
+echo "   sudo saitor-web             دوباره گرفتن SSL (وقتی دامنه‌ها درست شد)"
+echo "   sudo saitor-domains         عوض کردن دامنه‌ها"
 echo "   sudo saitor-set NAME        گذاشتن یک رمز یا تنظیم (مثلاً SMS_API_KEY، ZARINPAL_MERCHANT، BALE_BOT_TOKEN)"
 echo " پشتیبان پایگاه داده هر شب در /var/backups/saitor"
 echo "=============================================="

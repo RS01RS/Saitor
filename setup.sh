@@ -20,16 +20,26 @@ say(){ printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 ok(){ printf '\033[1;32m✓ %s\033[0m\n' "$*"; }
 warn(){ printf '\033[1;33m! %s\033[0m\n' "$*"; }
 die(){ printf '\033[1;31m✗ %s\033[0m\n' "$*"; exit 1; }
-ask(){ local v; read -r -p "$1: " v < "$TTY" 2>/dev/null || true; printf '%s' "${v:-${2:-}}"; }
-asks(){ local v; read -r -s -p "$1: " v < "$TTY" 2>/dev/null || true; echo > "$TTY" 2>/dev/null || true; printf '%s' "$v"; }
+# Prompts go straight to the terminal (stdout is captured by $(...) and stdin is the piped script).
+ask(){ local v=""; { printf '\033[1m%s:\033[0m ' "$1" > "$TTY"; } 2>/dev/null && { read -r v 2>/dev/null < "$TTY" || true; }; printf '%s' "${v:-${2:-}}"; }
+asks(){ local v=""; { printf '\033[1m%s:\033[0m ' "$1" > "$TTY"; } 2>/dev/null && { read -r -s v 2>/dev/null < "$TTY" || true; { echo > "$TTY"; } 2>/dev/null; }; printf '%s' "$v"; }
 
 [ "$(id -u)" = 0 ] || die "با sudo اجرا کنید (یا با کاربر root)."
 grep -qi ubuntu /etc/os-release || warn "این اسکریپت برای Ubuntu نوشته شده؛ ادامه می‌دهیم."
 [ "$(uname -m)" = x86_64 ] || die "فقط سرورهای 64 بیتی معمولی (x86_64) پشتیبانی می‌شوند."
 IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src")print $(i+1)}' | head -1); [ -n "$IP" ] || IP=$(hostname -I | awk '{print $1}')
+isip(){ printf '%s' "$1" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; }
+PUBIP="${SAITOR_PUBLIC_IP:-}"
+for u in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do isip "$PUBIP" && break; PUBIP=$(curl -fs4 -m 6 "$u" 2>/dev/null | tr -d '[:space:]'); done
+isip "$PUBIP" || PUBIP=$IP
+NAT=0; [ "$PUBIP" != "$IP" ] && NAT=1
 
 echo "=============================================="
+if [ "$NAT" = 1 ]; then
+echo "   نصب سرور سایتور   ·   IP عمومی: $PUBIP   (داخلی: $IP)"
+else
 echo "   نصب سرور سایتور   ·   IP این سرور: $IP"
+fi
 echo "=============================================="
 
 UPDATE=0
@@ -134,7 +144,7 @@ if [ "$UPDATE" = 0 ]; then
   KEYS=$(cd "$APP/server" && "$NODE" src/keys.js)
   SIGN=$(printf '%s\n' "$KEYS" | grep '^SIGNING_KEY_PEM=')
   DATA=$(printf '%s\n' "$KEYS" | grep '^DATA_KEY=')
-  if [ -n "$DOMAIN" ]; then PUB="https://$DOMAIN"; else PUB="http://$IP"; fi
+  if [ -n "$DOMAIN" ]; then PUB="https://$DOMAIN"; else PUB="http://$PUBIP"; fi
   umask 077
   cat > "$ENVF" <<EOF
 NODE_ENV=production
@@ -248,7 +258,8 @@ val(){ grep -E "^$1=" "$F" 2>/dev/null | tail -1 | cut -d= -f2-; }
 API=$(val PUBLIC_URL | sed -nE 's#^https?://([a-z0-9.-]+\.[a-z]{2,}).*#\1#p')
 SITE=$(val SITE_DOMAIN); MORE=$(val REDIRECT_DOMAINS); EMAIL=$(val CERT_EMAIL)
 IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src")print $(i+1)}' | head -1)
-PUBIP=${SAITOR_PUBLIC_IP:-$(curl -fs4 -m 8 https://api.ipify.org 2>/dev/null || true)}
+PUBIP="${SAITOR_PUBLIC_IP:-}"
+for u in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do printf '%s' "$PUBIP" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && break; PUBIP=$(curl -fs4 -m 6 "$u" 2>/dev/null | tr -d '[:space:]'); done
 
 PROBE=saitor-probe-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 direct(){ local a; a=$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u); [ -n "$a" ] || return 1; echo "$a" | grep -qx "${IP:-x}" && return 0; [ -n "$PUBIP" ] && echo "$a" | grep -qx "$PUBIP"; }
@@ -264,7 +275,11 @@ cert(){ # cert NAME domain...
   local n=$1; shift
   local ok="" miss=""
   for d in "$@"; do if points "$d"; then ok="$ok $d"; else miss="$miss $d"; fi; done
-  [ -n "$miss" ] && echo "! این دامنه‌ها هنوز به IP این سرور (${PUBIP:-$IP}) اشاره نمی‌کنند و فعلاً بدون SSL می‌مانند:$miss"
+  if [ -n "$miss" ]; then
+    echo "! این دامنه‌ها هنوز به این سرور نمی‌رسند و فعلاً بدون SSL می‌مانند:$miss"
+    echo "  رکورد A آن‌ها باید ${PUBIP:-$IP} باشد."
+    [ -n "$PUBIP" ] && [ "$PUBIP" != "$IP" ] && echo "  این سرور پشت NAT است (آدرس داخلی $IP): پورت‌های 80 و 443 را در پنل سرور یا مودم به $IP فوروارد کنید."
+  fi
   [ -n "$ok" ] || return 0
   if have "$n" && [ -z "$(comm -13 <(cert_names "$n") <(printf '%s\n' $ok | sort))" ]; then return 0; fi
   local args=()
@@ -463,4 +478,9 @@ echo "   sudo saitor-web             دوباره گرفتن SSL (وقتی دا�
 echo "   sudo saitor-domains         عوض کردن دامنه‌ها"
 echo "   sudo saitor-set NAME        گذاشتن یک رمز یا تنظیم (مثلاً SMS_API_KEY، ZARINPAL_MERCHANT، BALE_BOT_TOKEN)"
 echo " پشتیبان پایگاه داده هر شب در /var/backups/saitor"
+if [ "$NAT" = 1 ]; then
+  echo
+  echo " این سرور پشت NAT است (آدرس داخلی $IP، آدرس عمومی $PUBIP)."
+  echo " پورت‌های 80 و 443 باید در پنل سرور یا مودم به $IP فوروارد شده باشند."
+fi
 echo "=============================================="

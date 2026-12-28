@@ -52,10 +52,10 @@ echo "=============================================="
 
 UPDATE=0
 [ -f "$ENVF" ] && UPDATE=1
-# the package is locked; the password is kept only on this server after the first install
+# The package is locked. The password is asked on every install and update and never kept
+# on the server (Reza 2026-12-28); an old saved copy from earlier versions is removed.
 PASSF=$APP/.pkgpass
 PKGPASS="${SAITOR_PASS:-}"
-[ -z "$PKGPASS" ] && [ -f "$PASSF" ] && PKGPASS=$(cat "$PASSF")
 [ -z "$PKGPASS" ] && PKGPASS=$(asks "رمز بسته‌ی نصب سایتور (موقع تایپ دیده نمی‌شود)")
 PKGPASS=$(printf '%s' "$PKGPASS" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 [ -n "$PKGPASS" ] || die "بدون رمز بسته نصب نمی‌شود."
@@ -134,7 +134,7 @@ until unlock "$PKGPASS"; do
   PKGPASS=$(asks "رمز بسته‌ی نصب سایتور"); PKGPASS=$(printf '%s' "$PKGPASS" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 done
 rm -f "$TMP/pkg.enc"
-mkdir -p "$APP"; ( umask 077; printf '%s' "$PKGPASS" > "$PASSF" ); chmod 600 "$PASSF"
+mkdir -p "$APP"; rm -f "$PASSF"; unset PKGPASS
 ok "بسته‌ی نسخه‌ی $VERSION دریافت شد"
 
 # ---------- 3. install files ----------

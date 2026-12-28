@@ -236,28 +236,51 @@ fi
 
 # ---------- 6. web server + SSL ----------
 say "۶/۷ تنظیم nginx، دامنه‌ها و گواهی SSL"
-mkdir -p /var/www/acme /var/www/saitor-site
-[ -f /var/www/saitor-site/index.html ] || cat > /var/www/saitor-site/index.html <<'SAITOR_HTML_END'
+# Website: /var/www/saitor/site (the owner panel rebuilds it on publish, so the folder belongs to
+# the saitor user), pictures from the panel in /var/www/saitor/uploads (kept across updates).
+WEB=/var/www/saitor
+mkdir -p /var/www/acme "$WEB/site" "$WEB/uploads" "$APP/data"
+if [ -d /var/www/saitor-site ] && [ ! -f "$WEB/site/index.html" ]; then cp -a /var/www/saitor-site/. "$WEB/site/" 2>/dev/null || true; fi
+[ -f "$WEB/site/index.html" ] || cat > "$WEB/site/index.html" <<'SAITOR_HTML_END'
 <!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>سایتور</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:Vazirmatn,Tahoma,sans-serif;background:linear-gradient(135deg,#6338e8,#4d4cf0 50%,#087bff);color:#fff;text-align:center}h1{font-size:44px;margin:0}p{opacity:.9}</style></head>
 <body><div><h1>سایتور</h1><p>ویرایش هوشمند، مدیریت حرفه‌ای</p><p>به‌زودی</p></div></body></html>
 SAITOR_HTML_END
-# website + app download (public files, from the same mirrors as the package)
+chown -R saitor:saitor "$WEB" "$APP/data"
+chmod 755 "$WEB" "$WEB/uploads"
+# website files (public, from the same mirrors as the package). The app file is not published for now.
 if fetch "site/manifest.txt" "$TMP/site-manifest.txt"; then
   SITE_OK=1
   while read -r kind name sum; do
     [ "$kind" = file ] || continue
     if ! fetch "site/$name" "$TMP/$name" || ! echo "$sum  $TMP/$name" | sha256sum -c --status; then SITE_OK=0; warn "فایل $name سایت دریافت نشد؛ بعداً sudo saitor-update را بزنید."; fi
   done < "$TMP/site-manifest.txt"
-  if [ "$SITE_OK" = 1 ] && [ -f "$TMP/saitor-site.zip" ]; then
-    rm -rf /var/www/saitor-site.new && mkdir -p /var/www/saitor-site.new/download
-    python3 -m zipfile -e "$TMP/saitor-site.zip" /var/www/saitor-site.new/ \
-      && { [ -f "$TMP/saitor.apk" ] && cp "$TMP/saitor.apk" /var/www/saitor-site.new/download/saitor.apk || true; } \
-      && rm -rf /var/www/saitor-site.old && { [ -d /var/www/saitor-site ] && mv /var/www/saitor-site /var/www/saitor-site.old || true; } \
-      && mv /var/www/saitor-site.new /var/www/saitor-site && rm -rf /var/www/saitor-site.old \
-      && chmod -R a+rX /var/www/saitor-site && ok "سایت معرفی نسخه‌ی $(awk '$1=="version"{print $2}' "$TMP/site-manifest.txt") گذاشته شد"
+  SITE_V=$(awk '$1=="version"{print $2}' "$TMP/site-manifest.txt")
+  RENDERED=0
+  if [ "$SITE_OK" = 1 ] && [ -f "$TMP/site-src.zip" ]; then
+    rm -rf "$APP/site-src.new" && mkdir -p "$APP/site-src.new"
+    if python3 -m zipfile -e "$TMP/site-src.zip" "$APP/site-src.new/" && [ -f "$APP/site-src.new/site-src/render.mjs" ]; then
+      rm -rf "$APP/site-src.old"; [ -d "$APP/site-src" ] && mv "$APP/site-src" "$APP/site-src.old"
+      mv "$APP/site-src.new/site-src" "$APP/site-src" && rm -rf "$APP/site-src.new" "$APP/site-src.old"
+      chown -R root:root "$APP/site-src" && chmod -R a+rX "$APP/site-src"
+      # the owner's saved content (if any) over the new defaults, so edits survive updates
+      SRC_JSON="$APP/data/site-content.json"; [ -f "$SRC_JSON" ] || SRC_JSON="$APP/site-src/content.json"
+      if runuser -u saitor -- "$NODE" "$APP/site-src/render.mjs" "$SRC_JSON" "$WEB/site" >"$TMP/render.log" 2>&1; then
+        RENDERED=1; ok "سایت معرفی نسخه‌ی $SITE_V ساخته شد"
+      else
+        warn "ساخت سایت از محتوای پنل انجام نشد ($(tail -1 "$TMP/render.log")). نسخه‌ی آماده گذاشته می‌شود."
+      fi
+    fi
+  fi
+  if [ "$SITE_OK" = 1 ] && [ "$RENDERED" = 0 ] && [ -f "$TMP/saitor-site.zip" ]; then
+    rm -rf "$WEB/site.new" && mkdir -p "$WEB/site.new"
+    python3 -m zipfile -e "$TMP/saitor-site.zip" "$WEB/site.new/" \
+      && rm -rf "$WEB/site.old" && { [ -d "$WEB/site" ] && mv "$WEB/site" "$WEB/site.old" || true; } \
+      && mv "$WEB/site.new" "$WEB/site" && rm -rf "$WEB/site.old" \
+      && chown -R saitor:saitor "$WEB/site" && chmod -R a+rX "$WEB/site" && ok "سایت معرفی نسخه‌ی $SITE_V گذاشته شد"
   fi
 fi
+rm -rf /var/www/saitor-site /var/www/saitor-site.old /var/www/saitor-site.new
 cat > /usr/local/bin/saitor-web <<'SAITOR_WEB_END'
 #!/usr/bin/env bash
 # nginx + SSL for the Saitor domains, from /opt/saitor/.env:
@@ -317,7 +340,7 @@ HDR='proxy_set_header Host $host; proxy_set_header X-Forwarded-For $remote_addr;
 PROXY="location / { proxy_pass http://127.0.0.1:8080; $HDR proxy_read_timeout 330s; }"
 SSLP='ssl_protocols TLSv1.2 TLSv1.3; ssl_session_cache shared:SSL:10m; ssl_session_timeout 1d; add_header Strict-Transport-Security "max-age=31536000" always;'
 # The website is plain files; the health-check page, referral links and the API also answer on it.
-SITEB="root /var/www/saitor-site; index index.html; absolute_redirect off; location ^~ /account { try_files \$uri \$uri/index.html /account/index.html; } location / { try_files \$uri \$uri/ \$uri.html /index.html; } location ~ ^/(r/|check|v1/|health) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /download/ { types { application/vnd.android.package-archive apk; } add_header Cache-Control \"no-cache\"; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
+SITEB="root /var/www/saitor/site; index index.html; absolute_redirect off; error_page 404 /404.html; add_header X-Frame-Options SAMEORIGIN always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; gzip on; gzip_types text/css application/javascript application/json image/svg+xml application/xml text/xml text/plain; location = /index.html { if (\$request_uri ~ ^/index\\.html) { return 301 /; } } location ^~ /account { try_files \$uri \$uri/index.html /account/index.html; } location / { try_files \$uri \$uri/ \$uri.html =404; } location ~ ^/(r/|check|v1/|health) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /uploads/ { alias /var/www/saitor/uploads/; expires 30d; add_header X-Content-Type-Options nosniff always; add_header Content-Security-Policy \"default-src 'none'; style-src 'unsafe-inline'\" always; } location ^~ /download/ { return 404; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
 # CDN addresses we trust for the real client IP: ArvanCloud's published list (fetched when the
 # server can reach it), else the built-in copy. Extra ranges: SAITOR_CDN_IPS="1.2.3.0/24 ...".
 CDNF=/etc/nginx/conf.d/saitor-cdn.conf
@@ -387,7 +410,7 @@ write(){
   fi
 }
 
-mkdir -p /var/www/acme/.well-known/acme-challenge /var/www/saitor-site
+mkdir -p /var/www/acme/.well-known/acme-challenge /var/www/saitor/site
 cdn_conf
 write || exit 1
 echo "$PROBE" > "/var/www/acme/.well-known/acme-challenge/$PROBE"
@@ -479,6 +502,13 @@ grep -v "^$K=" "$F" > "$F.tmp" || true
 mv "$F.tmp" "$F"; chown saitor:saitor "$F"; chmod 600 "$F"
 systemctl restart saitor && echo "ذخیره شد و سرور دوباره روشن شد."
 EOF
+cat > /usr/local/bin/saitor-owner-reset <<'EOF'
+#!/bin/sh
+# Clears the owner panel's second password (authenticator), e.g. after changing phones.
+# Next time the owner opens the panel in the app, it asks to set it up again.
+su postgres -c "psql -q -d saitor -c \"DELETE FROM owner_totp\"" && echo "رمز دوم پنل مالک پاک شد. در برنامه دوباره تنظیمش کنید."
+EOF
+chmod 755 /usr/local/bin/saitor-owner-reset
 cat > /usr/local/bin/saitor-status <<'EOF'
 #!/bin/sh
 systemctl is-active saitor >/dev/null && echo "سرویس: روشن" || echo "سرویس: خاموش"

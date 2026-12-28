@@ -248,6 +248,12 @@ if [ -d /var/www/saitor-site ] && [ ! -f "$WEB/site/index.html" ]; then cp -a /v
 SAITOR_HTML_END
 chown -R saitor:saitor "$WEB" "$APP/data"
 chmod 755 "$WEB" "$WEB/uploads"
+# Public contact moved to support@ (2026-12-28): fix the saved panel content where it still says info@saitor.ir.
+if [ -f "$APP/data/site-content.json" ]; then
+  "$NODE" -e 'const fs=require("fs"),f=process.argv[1];const c=JSON.parse(fs.readFileSync(f,"utf8"));if(c.site&&c.site.email==="info@saitor.ir"){c.site.email="support@saitor.ir";fs.writeFileSync(f+".tmp",JSON.stringify(c,null,1));fs.renameSync(f+".tmp",f)}' "$APP/data/site-content.json" 2>/dev/null || true
+  chown saitor:saitor "$APP/data/site-content.json" 2>/dev/null || true
+fi
+su postgres -c "psql -q -d saitor -c \"UPDATE owner_docs SET draft = jsonb_set(draft, '{site,email}', '\\\"support@saitor.ir\\\"') WHERE key = 'site' AND draft->'site'->>'email' = 'info@saitor.ir'; UPDATE owner_docs SET published = jsonb_set(published, '{site,email}', '\\\"support@saitor.ir\\\"') WHERE key = 'site' AND published->'site'->>'email' = 'info@saitor.ir';\"" >/dev/null 2>&1 || true
 # website files (public, from the same mirrors as the package). The app file is not published for now.
 if fetch "site/manifest.txt" "$TMP/site-manifest.txt"; then
   SITE_OK=1
@@ -511,6 +517,7 @@ cat > /usr/local/bin/saitor-mail <<'SAITOR_MAIL_END'
 #   sudo saitor-mail passwd info  گذاشتن یا عوض کردن رمز یک صندوق (دیده نمی‌شود)
 #   sudo saitor-mail add NAME     ساختن صندوق تازه، مثلاً support
 #   sudo saitor-mail dns          فقط رکوردهای DNS
+#   sudo saitor-mail ensure-support  ساختن support@ (اگر صندوق ندارد، به info@ می‌رسد)؛ بی‌سؤال
 #   sudo saitor-mail status       وضعیت، صف ارسال و آخرین خطاها
 #   sudo saitor-mail test ADDR    فرستادن یک ایمیل آزمایشی
 set -u
@@ -552,6 +559,9 @@ setpass(){ # setpass user
   echo "$u@$DOMAIN:$h:5000:5000::$VMAIL/$DOMAIN/$u::" >> "$USERS.tmp"
   mv "$USERS.tmp" "$USERS"; chown root:dovecot "$USERS"; chmod 640 "$USERS"
   mkdir -p "$VMAIL/$DOMAIN/$u"; chown -R vmail:vmail "$VMAIL"
+  if grep -q "^$u@$DOMAIN " /etc/postfix/saitor-aliases 2>/dev/null; then
+    sed -i "/^$u@$DOMAIN /d" /etc/postfix/saitor-aliases; postmap /etc/postfix/saitor-aliases
+  fi
   doveadm auth cache flush >/dev/null 2>&1 || true
   ok "رمز $u@$DOMAIN ذخیره شد."
 }
@@ -648,6 +658,7 @@ C
 
   # --- Postfix ---
   touch /etc/postfix/saitor-aliases
+  grep -q "^support@$DOMAIN:" "$USERS" 2>/dev/null || grep -q "^support@$DOMAIN " /etc/postfix/saitor-aliases || echo "support@$DOMAIN info@$DOMAIN" >> /etc/postfix/saitor-aliases
   for a in postmaster abuse admin no-reply noreply webmaster hostmaster; do
     grep -q "^$a@$DOMAIN " /etc/postfix/saitor-aliases || echo "$a@$DOMAIN info@$DOMAIN" >> /etc/postfix/saitor-aliases
   done
@@ -800,13 +811,13 @@ J
   # --- Saitor server: send through the local postfix (no password needed) ---
   if [ -f "$ENVF" ]; then
     for kv in "MAIL_PROVIDER=smtp" "SMTP_HOST=127.0.0.1" "SMTP_PORT=2525" "SMTP_USER=" "SMTP_PASS=" \
-              "MAIL_FROM=سایتور <no-reply@$DOMAIN>" "MAIL_REPLY_TO=info@$DOMAIN"; do
+              "MAIL_FROM=سایتور <no-reply@$DOMAIN>" "MAIL_REPLY_TO=support@$DOMAIN"; do
       k=${kv%%=*}; grep -v "^$k=" "$ENVF" > "$ENVF.tmp" || true
       [ -n "${kv#*=}" ] && printf '%s\n' "$kv" >> "$ENVF.tmp"
       mv "$ENVF.tmp" "$ENVF"
     done
     chown saitor:saitor "$ENVF"; chmod 600 "$ENVF"
-    systemctl restart saitor 2>/dev/null && ok "ایمیل‌های خودکار سایتور از no-reply@$DOMAIN فرستاده می‌شوند (پاسخ‌ها به info@)"
+    systemctl restart saitor 2>/dev/null && ok "ایمیل‌های خودکار سایتور از no-reply@$DOMAIN فرستاده می‌شوند (پاسخ‌ها به support@)"
   fi
   dns
   cat <<G
@@ -817,6 +828,27 @@ J
 G
 }
 
+ensure_support(){ # non-interactive, safe on every update
+  [ -d /etc/dovecot ] && [ -f "$USERS" ] && command -v postmap >/dev/null && [ -f /etc/postfix/main.cf ] || exit 0
+  local changed=0 cur
+  if ! grep -q "^support@$DOMAIN:" "$USERS" && ! grep -q "^support@$DOMAIN " /etc/postfix/saitor-aliases 2>/dev/null; then
+    echo "support@$DOMAIN info@$DOMAIN" >> /etc/postfix/saitor-aliases
+    maps; systemctl reload postfix 2>/dev/null || true
+    ok "support@$DOMAIN ساخته شد (به info@ می‌رسد)"
+  fi
+  if [ -f "$ENVF" ]; then
+    cur=$(val MAIL_REPLY_TO)
+    if [ "$cur" != "support@$DOMAIN" ]; then
+      grep -v "^MAIL_REPLY_TO=" "$ENVF" > "$ENVF.tmp" || true
+      echo "MAIL_REPLY_TO=support@$DOMAIN" >> "$ENVF.tmp"
+      mv "$ENVF.tmp" "$ENVF"; chown saitor:saitor "$ENVF" 2>/dev/null; chmod 600 "$ENVF"
+      changed=1
+    fi
+  fi
+  [ $changed = 1 ] && systemctl restart saitor 2>/dev/null && ok "پاسخ ایمیل‌های خودکار به support@$DOMAIN می‌رسد"
+  exit 0
+}
+
 case "${1:-install}" in
   install) install ;;
   passwd|add) [ -n "${2:-}" ] || { echo "مثال: sudo saitor-mail $1 info"; exit 1; }
@@ -824,6 +856,7 @@ case "${1:-install}" in
      setpass "$2" || exit 1
      maps; systemctl reload postfix ;;
   dns) dns ;;
+  ensure-support) ensure_support ;;
   status) status ;;
   test) [ -n "${2:-}" ] || { echo "مثال: sudo saitor-mail test you@gmail.com"; exit 1; }
      printf 'Subject: Saitor mail test\nFrom: info@%s\nTo: %s\n\nاین یک ایمیل آزمایشی از سرور سایتور است.\n' "$DOMAIN" "$2" | /usr/sbin/sendmail -f "info@$DOMAIN" "$2" \
@@ -832,6 +865,7 @@ case "${1:-install}" in
 esac
 SAITOR_MAIL_END
 chmod 755 /usr/local/bin/saitor-mail
+if [ -d /etc/dovecot ] && command -v postfix >/dev/null 2>&1; then /usr/local/bin/saitor-mail ensure-support >/dev/null 2>&1 || true; fi
 cat > /usr/local/bin/saitor-owner-reset <<'EOF'
 #!/bin/sh
 # Clears the owner panel's second password (authenticator), e.g. after changing phones.

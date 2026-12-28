@@ -528,9 +528,12 @@ for u in https://icanhazip.com https://ifconfig.me/ip https://api.ipify.org; do 
 PUBIP=${PUBIP:-46.245.98.78}
 
 ok(){ echo "✓ $*"; }; bad(){ echo "! $*"; }
+# ask the domain's own name server, not the local resolver (which also reads /etc/hosts)
+adig(){ local ns; ns=$(dig +short NS "$DOMAIN" 2>/dev/null | head -1); dig +short "$@" ${ns:+@$ns} 2>/dev/null | grep -vE '^localhost\.?$'; }
 
 maps(){ # which addresses exist, and who may send as whom
-  touch "$USERS" /etc/postfix/saitor-aliases
+  [ -e "$USERS" ] || touch "$USERS"; [ -e /etc/postfix/saitor-aliases ] || touch /etc/postfix/saitor-aliases
+  postmap /etc/postfix/saitor-aliases
   awk -F: 'NF>1{print $1" OK"}' "$USERS" > /etc/postfix/saitor-mailboxes
   awk -F: 'NF>1{print $1" "$1}' "$USERS" > /etc/postfix/saitor-senders
   awk -v d="@$DOMAIN" 'NF>1{print $1" info"d}' /etc/postfix/saitor-aliases >> /etc/postfix/saitor-senders
@@ -555,7 +558,7 @@ setpass(){ # setpass user
 
 dns(){
   local dk
-  local inip; inip=$(dig +short A "$HOST" 2>/dev/null | grep -E '^[0-9.]+$' | head -1); inip=${SAITOR_MAIL_IP:-${inip:-$PUBIP}}
+  local inip; inip=$(adig A "$HOST" | grep -E '^[0-9.]+$' | head -1); inip=${SAITOR_MAIL_IP:-${inip:-$PUBIP}}
   local spf="ip4:$inip"; [ "$PUBIP" != "$inip" ] && spf="$spf ip4:$PUBIP"
   dk=$(grep -o '"[^"]*"' "/etc/opendkim/keys/$DOMAIN/$SEL.txt" 2>/dev/null | tr -d '"\n')
   cat <<T
@@ -577,12 +580,13 @@ status(){
   ss -ltn | grep -qE ':25 ' && ok "درگاه 25 گوش می‌دهد" || bad "درگاه 25 گوش نمی‌دهد"
   [ -f "$LE/fullchain.pem" ] && ok "گواهی SSL برای $HOST هست" || bad "گواهی SSL برای $HOST هنوز گرفته نشده"
   local a mx ptr
-  a=$(dig +short A "$HOST" 2>/dev/null | xargs)
+  a=$(adig A "$HOST" | xargs)
   if [ -n "$a" ] && ! echo "$a" | grep -qE '^185\.143\.|^185\.215\.'; then ok "رکورد A $HOST = $a"; else bad "رکورد A $HOST = '${a:-ندارد}' (پروکسی ابرآروان باید خاموش باشد)"; fi
-  dig +short TXT "$DOMAIN" 2>/dev/null | grep -q "ip4:$PUBIP" && ok "SPF آی‌پی ارسال ($PUBIP) را دارد" || bad "SPF آی‌پی ارسال ($PUBIP) را ندارد"
-  mx=$(dig +short MX "$DOMAIN" 2>/dev/null | xargs); [ -n "$mx" ] && ok "MX: $mx" || bad "رکورد MX ندارد"
+  adig TXT "$DOMAIN" | grep -q "ip4:$PUBIP" && ok "SPF آی‌پی ارسال ($PUBIP) را دارد" || bad "SPF آی‌پی ارسال ($PUBIP) را ندارد"
+  mx=$(adig MX "$DOMAIN" | xargs); [ -n "$mx" ] && ok "MX: $mx" || bad "رکورد MX ندارد"
   ptr=$(dig +short -x "$PUBIP" 2>/dev/null | xargs); [ "$ptr" = "$HOST." ] && ok "PTR درست است" || bad "PTR آی‌پی $PUBIP = '${ptr:-ندارد}' (بدون آن جیمیل ممکن است اسپم کند)"
   echo "صف ارسال: $(postqueue -p 2>/dev/null | tail -1)"
+  echo "آخرین ارسال‌ها:"; journalctl --since "-24h" --no-pager 2>/dev/null | grep -oE "postfix/(smtp|lmtp)\[[0-9]+\]: [A-F0-9]+: to=<[^>]+>.*status=[a-z]+( \([^)]*)?" | sed -E 's/postfix\/[a-z]+\[[0-9]+\]: [A-F0-9]+: //; s/, (orig_to|relay|delay|delays|dsn)=[^,]*//g' | tail -6
   journalctl -u postfix@- -u dovecot --since "-1h" --no-pager 2>/dev/null | grep -iE "reject|error|warning|bounced|deferred" | grep -viE "pass" | tail -8
 }
 
@@ -600,7 +604,7 @@ install(){
   id vmail >/dev/null 2>&1 || useradd -u 5000 -g vmail -d "$VMAIL" -s /usr/sbin/nologin vmail
   mkdir -p "$VMAIL/$DOMAIN"; chown -R vmail:vmail "$VMAIL"; chmod 770 "$VMAIL"
   echo "$HOST" > /etc/mailname
-  grep -qE "^127\.0\.0\.1[[:space:]].*\b$HOST\b" /etc/hosts || echo "127.0.0.1 $HOST" >> /etc/hosts
+  sed -i "/^127\.0\.0\.1[[:space:]]\+$HOST\$/d" /etc/hosts   # older versions added this; not needed
 
   # --- SSL: same webroot the Saitor nginx already serves on port 80 ---
   CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem; KEY=/etc/ssl/private/ssl-cert-snakeoil.key

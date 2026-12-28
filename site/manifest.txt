@@ -1,3 +1,2 @@
 version 1.8
 file saitor-site.zip b299ccbf688692147a2a6da66712d613f3e7082723c1b84a7ee7795f4b4f9634
-file saitor.apk bb66663c1d0ddbe7e501ae650863bec766e9425cf6012dfe20b3043cf3dae962

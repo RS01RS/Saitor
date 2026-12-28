@@ -478,6 +478,7 @@ for p in $SSHP; do ufw allow "$p"/tcp >/dev/null 2>&1 || true; done
 ok "پورت SSH باز ماند: $(echo $SSHP | tr ' ' ',')"
 ufw allow 80/tcp >/dev/null 2>&1 || true
 ufw allow 443/tcp >/dev/null 2>&1 || true
+if [ -d /etc/dovecot ] && command -v postfix >/dev/null 2>&1; then for p in 25 465 587 993; do ufw allow "$p"/tcp >/dev/null 2>&1 || true; done; fi
 ufw --force enable >/dev/null 2>&1 || true
 cat > /usr/local/bin/saitor-update <<'EOF'
 #!/bin/sh
@@ -502,6 +503,324 @@ grep -v "^$K=" "$F" > "$F.tmp" || true
 mv "$F.tmp" "$F"; chown saitor:saitor "$F"; chmod 600 "$F"
 systemctl restart saitor && echo "ذخیره شد و سرور دوباره روشن شد."
 EOF
+# Domain email (info@...) on this server: run by hand once, never automatically.
+cat > /usr/local/bin/saitor-mail <<'SAITOR_MAIL_END'
+#!/usr/bin/env bash
+# saitor-mail — ایمیل دامنه روی همین سرور (Postfix + Dovecot + OpenDKIM)
+#   sudo saitor-mail              نصب یا تعمیر، و نشان دادن رکوردهای DNS
+#   sudo saitor-mail passwd info  گذاشتن یا عوض کردن رمز یک صندوق (دیده نمی‌شود)
+#   sudo saitor-mail add NAME     ساختن صندوق تازه، مثلاً support
+#   sudo saitor-mail dns          فقط رکوردهای DNS
+#   sudo saitor-mail status       وضعیت، صف ارسال و آخرین خطاها
+#   sudo saitor-mail test ADDR    فرستادن یک ایمیل آزمایشی
+set -u
+[ "$(id -u)" = 0 ] || { echo "با sudo اجرا کنید"; exit 1; }
+ENVF=/opt/saitor/.env
+val(){ grep -E "^$1=" "$ENVF" 2>/dev/null | tail -1 | cut -d= -f2-; }
+DOMAIN=${SAITOR_MAIL_DOMAIN:-$(val SITE_DOMAIN)}; DOMAIN=${DOMAIN:-saitor.ir}
+HOST=mail.$DOMAIN
+SEL=saitor
+VMAIL=/var/mail/vhosts
+USERS=/etc/dovecot/saitor-users
+LE=/etc/letsencrypt/live/mail
+PUBIP=${SAITOR_PUBLIC_IP:-}
+for u in https://icanhazip.com https://ifconfig.me/ip https://api.ipify.org; do printf '%s' "$PUBIP" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && break; PUBIP=$(curl -fs4 -m 6 "$u" 2>/dev/null | tr -d '[:space:]' || true); done
+PUBIP=${PUBIP:-46.245.98.78}
+
+ok(){ echo "✓ $*"; }; bad(){ echo "! $*"; }
+
+maps(){ # which addresses exist, and who may send as whom
+  touch "$USERS" /etc/postfix/saitor-aliases
+  awk -F: 'NF>1{print $1" OK"}' "$USERS" > /etc/postfix/saitor-mailboxes
+  awk -F: 'NF>1{print $1" "$1}' "$USERS" > /etc/postfix/saitor-senders
+  awk -v d="@$DOMAIN" 'NF>1{print $1" info"d}' /etc/postfix/saitor-aliases >> /etc/postfix/saitor-senders
+  postmap /etc/postfix/saitor-mailboxes; postmap /etc/postfix/saitor-senders
+}
+
+setpass(){ # setpass user
+  local u=$1 p1 p2 h
+  [[ "$u" =~ ^[a-z0-9][a-z0-9._-]{0,40}$ ]] || { bad "اسم صندوق فقط حروف کوچک انگلیسی و عدد"; return 1; }
+  read -r -s -p "رمز تازه برای $u@$DOMAIN (دیده نمی‌شود، دست‌کم ۱۰ حرف): " p1 < /dev/tty; echo
+  read -r -s -p "دوباره همان رمز: " p2 < /dev/tty; echo
+  [ "$p1" = "$p2" ] || { bad "دو رمز یکی نبودند. دوباره امتحان کنید."; return 1; }
+  [ ${#p1} -ge 10 ] || { bad "رمز کوتاه است."; return 1; }
+  h=$(doveadm pw -s SHA512-CRYPT -p "$p1") || return 1
+  touch "$USERS"; grep -v "^$u@$DOMAIN:" "$USERS" > "$USERS.tmp" || true
+  echo "$u@$DOMAIN:$h:5000:5000::$VMAIL/$DOMAIN/$u::" >> "$USERS.tmp"
+  mv "$USERS.tmp" "$USERS"; chown root:dovecot "$USERS"; chmod 640 "$USERS"
+  mkdir -p "$VMAIL/$DOMAIN/$u"; chown -R vmail:vmail "$VMAIL"
+  doveadm auth cache flush >/dev/null 2>&1 || true
+  ok "رمز $u@$DOMAIN ذخیره شد."
+}
+
+dns(){
+  local dk
+  dk=$(grep -o '"[^"]*"' "/etc/opendkim/keys/$DOMAIN/$SEL.txt" 2>/dev/null | tr -d '"\n')
+  cat <<T
+
+──── رکوردهای DNS در ابرآروان (دامنه‌ی $DOMAIN) ────
+1) نوع A     نام: mail          مقدار: $PUBIP     ← ابر نارنجی (پروکسی CDN) حتماً خاموش
+2) نوع MX    نام: @             مقدار: $HOST      اولویت: 10
+3) نوع TXT   نام: @             مقدار: v=spf1 ip4:$PUBIP mx ~all
+4) نوع TXT   نام: $SEL._domainkey
+   مقدار: $dk
+5) نوع TXT   نام: _dmarc        مقدار: v=DMARC1; p=none; rua=mailto:info@$DOMAIN
+و از ابر آراد: رکورد PTR آی‌پی $PUBIP = $HOST
+────────────────────────────────────────────
+T
+}
+
+status(){
+  for s in postfix dovecot opendkim; do systemctl is-active --quiet $s && ok "$s روشن" || bad "$s خاموش"; done
+  ss -ltn | grep -qE ':25 ' && ok "درگاه 25 گوش می‌دهد" || bad "درگاه 25 گوش نمی‌دهد"
+  [ -f "$LE/fullchain.pem" ] && ok "گواهی SSL برای $HOST هست" || bad "گواهی SSL برای $HOST هنوز گرفته نشده"
+  local a mx ptr
+  a=$(dig +short A "$HOST" 2>/dev/null | xargs)
+  if [ "$a" = "$PUBIP" ]; then ok "رکورد A $HOST درست است"; else bad "رکورد A $HOST = '${a:-ندارد}' (باید $PUBIP باشد و پروکسی خاموش)"; fi
+  mx=$(dig +short MX "$DOMAIN" 2>/dev/null | xargs); [ -n "$mx" ] && ok "MX: $mx" || bad "رکورد MX ندارد"
+  ptr=$(dig +short -x "$PUBIP" 2>/dev/null | xargs); [ "$ptr" = "$HOST." ] && ok "PTR درست است" || bad "PTR = '${ptr:-ندارد}' (باید $HOST باشد؛ از ابر آراد بخواهید)"
+  echo "صف ارسال: $(postqueue -p 2>/dev/null | tail -1)"
+  journalctl -u postfix@- -u dovecot --since "-1h" --no-pager 2>/dev/null | grep -iE "reject|error|warning|bounced|deferred" | grep -viE "pass" | tail -8
+}
+
+install(){
+  echo "نصب ایمیل برای $DOMAIN (سرور $HOST)…"
+  export DEBIAN_FRONTEND=noninteractive
+  debconf-set-selections <<< "postfix postfix/mailname string $HOST"
+  debconf-set-selections <<< "postfix postfix/main_mailer_type string 'Internet Site'"
+  apt-get update -qq >/dev/null 2>&1
+  apt-get install -y -qq postfix dovecot-core dovecot-imapd dovecot-lmtpd opendkim opendkim-tools fail2ban dnsutils ssl-cert certbot >/dev/null 2>&1 \
+    || { bad "نصب بسته‌ها انجام نشد. اینترنت سرور را بررسی کنید و دوباره بزنید."; exit 1; }
+  ok "بسته‌ها نصب شد"
+
+  getent group vmail >/dev/null || groupadd -g 5000 vmail
+  id vmail >/dev/null 2>&1 || useradd -u 5000 -g vmail -d "$VMAIL" -s /usr/sbin/nologin vmail
+  mkdir -p "$VMAIL/$DOMAIN"; chown -R vmail:vmail "$VMAIL"; chmod 770 "$VMAIL"
+  echo "$HOST" > /etc/mailname
+  grep -qE "^127\.0\.0\.1[[:space:]].*\b$HOST\b" /etc/hosts || echo "127.0.0.1 $HOST" >> /etc/hosts
+
+  # --- SSL: same webroot the Saitor nginx already serves on port 80 ---
+  CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem; KEY=/etc/ssl/private/ssl-cert-snakeoil.key
+  if [ ! -f "$LE/fullchain.pem" ]; then
+    mkdir -p /var/www/acme
+    local em; em=$(val CERT_EMAIL)
+    if certbot certonly --webroot -w /var/www/acme -n --agree-tos --cert-name mail -d "$HOST" \
+         $( [ -n "$em" ] && echo "-m $em" || echo --register-unsafely-without-email ) >/tmp/saitor-mail-cert.log 2>&1; then
+      ok "گواهی SSL برای $HOST گرفته شد"
+    else
+      bad "گواهی SSL هنوز گرفته نشد (رکورد A mail باید $PUBIP باشد و پروکسی خاموش). بعد از ساختن رکورد دوباره sudo saitor-mail بزنید."
+    fi
+  fi
+  if [ -f "$LE/fullchain.pem" ]; then CERT=$LE/fullchain.pem; KEY=$LE/privkey.pem; fi
+  mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+  printf '#!/bin/sh\nsystemctl reload postfix dovecot 2>/dev/null || true\n' > /etc/letsencrypt/renewal-hooks/deploy/saitor-mail
+  chmod 755 /etc/letsencrypt/renewal-hooks/deploy/saitor-mail
+
+  # --- OpenDKIM ---
+  mkdir -p "/etc/opendkim/keys/$DOMAIN"
+  [ -f "/etc/opendkim/keys/$DOMAIN/$SEL.private" ] || opendkim-genkey -b 2048 -d "$DOMAIN" -s "$SEL" -D "/etc/opendkim/keys/$DOMAIN"
+  chown -R opendkim:opendkim /etc/opendkim; chmod 700 "/etc/opendkim/keys/$DOMAIN"
+  echo "$SEL._domainkey.$DOMAIN $DOMAIN:$SEL:/etc/opendkim/keys/$DOMAIN/$SEL.private" > /etc/opendkim/key.table
+  echo "*@$DOMAIN $SEL._domainkey.$DOMAIN" > /etc/opendkim/signing.table
+  printf '127.0.0.1\nlocalhost\n%s\n' "$DOMAIN" > /etc/opendkim/trusted.hosts
+  cat > /etc/opendkim.conf <<C
+Syslog yes
+UMask 007
+Mode sv
+Canonicalization relaxed/simple
+OversignHeaders From
+KeyTable refile:/etc/opendkim/key.table
+SigningTable refile:/etc/opendkim/signing.table
+ExternalIgnoreList /etc/opendkim/trusted.hosts
+InternalHosts /etc/opendkim/trusted.hosts
+Socket inet:8891@127.0.0.1
+PidFile /run/opendkim/opendkim.pid
+UserID opendkim
+C
+  systemctl enable -q opendkim; systemctl restart opendkim
+
+  # --- Postfix ---
+  touch /etc/postfix/saitor-aliases
+  for a in postmaster abuse admin no-reply noreply webmaster hostmaster; do
+    grep -q "^$a@$DOMAIN " /etc/postfix/saitor-aliases || echo "$a@$DOMAIN info@$DOMAIN" >> /etc/postfix/saitor-aliases
+  done
+  postmap /etc/postfix/saitor-aliases
+  postconf -e \
+    "myhostname = $HOST" "mydomain = $DOMAIN" "myorigin = \$mydomain" "mydestination = localhost" \
+    "inet_interfaces = all" "inet_protocols = ipv4" "mynetworks = 127.0.0.0/8" \
+    "smtpd_banner = \$myhostname ESMTP" "biff = no" "message_size_limit = 26214400" "mailbox_size_limit = 0" \
+    "virtual_mailbox_domains = $DOMAIN" "virtual_mailbox_maps = hash:/etc/postfix/saitor-mailboxes" "virtual_alias_maps = hash:/etc/postfix/saitor-aliases" \
+    "virtual_transport = lmtp:unix:private/dovecot-lmtp" \
+    "smtpd_tls_cert_file = $CERT" "smtpd_tls_key_file = $KEY" "smtpd_tls_security_level = may" \
+    "smtpd_tls_mandatory_protocols = >=TLSv1.2" "smtpd_tls_protocols = >=TLSv1.2" \
+    "smtp_tls_security_level = may" "smtp_tls_loglevel = 1" "smtpd_tls_loglevel = 0" \
+    "smtpd_sasl_type = dovecot" "smtpd_sasl_path = private/auth" "smtpd_sasl_auth_enable = no" \
+    "smtpd_helo_required = yes" \
+    "smtpd_helo_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_invalid_helo_hostname, reject_non_fqdn_helo_hostname" \
+    "smtpd_sender_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_non_fqdn_sender, reject_unknown_sender_domain" \
+    "smtpd_recipient_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_non_fqdn_recipient, reject_unknown_recipient_domain" \
+    "smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination" \
+    "disable_vrfy_command = yes" "smtpd_delay_reject = yes" \
+    "milter_default_action = accept" "milter_protocol = 6" "smtpd_milters = inet:127.0.0.1:8891" "non_smtpd_milters = inet:127.0.0.1:8891" \
+    "smtpd_sender_login_maps = hash:/etc/postfix/saitor-senders"
+  # Logged-in users may send only as their own address (info may also send as the aliases).
+  maps
+  # submission 587 (STARTTLS) + 465 (SSL) for phones; 2525 on loopback for the Saitor server's own mail
+  local MC=/etc/postfix/master.cf
+  sed -i '/^# saitor-mail begin/,/^# saitor-mail end/d' "$MC"
+  cat >> "$MC" <<M
+# saitor-mail begin
+submission inet n       -       y       -       -       smtpd
+  -o syslog_name=postfix/submission
+  -o smtpd_tls_security_level=encrypt
+  -o smtpd_sasl_auth_enable=yes
+  -o smtpd_tls_auth_only=yes
+  -o smtpd_client_restrictions=permit_sasl_authenticated,reject
+  -o smtpd_sender_restrictions=reject_sender_login_mismatch,permit_sasl_authenticated,reject
+  -o smtpd_relay_restrictions=permit_sasl_authenticated,reject
+submissions inet n      -       y       -       -       smtpd
+  -o syslog_name=postfix/submissions
+  -o smtpd_tls_wrappermode=yes
+  -o smtpd_sasl_auth_enable=yes
+  -o smtpd_client_restrictions=permit_sasl_authenticated,reject
+  -o smtpd_sender_restrictions=reject_sender_login_mismatch,permit_sasl_authenticated,reject
+  -o smtpd_relay_restrictions=permit_sasl_authenticated,reject
+127.0.0.1:2525 inet n   -       y       -       -       smtpd
+  -o syslog_name=postfix/saitor-app
+  -o smtpd_tls_security_level=none
+  -o smtpd_client_restrictions=permit_mynetworks,reject
+  -o smtpd_relay_restrictions=permit_mynetworks,reject
+# saitor-mail end
+M
+
+  # --- Dovecot ---
+  touch "$USERS"; chown root:dovecot "$USERS"; chmod 640 "$USERS"
+  cat > /etc/dovecot/conf.d/99-saitor.conf <<D
+# made by saitor-mail
+protocols = imap lmtp
+listen = *
+ssl = required
+ssl_cert = <$CERT
+ssl_key = <$KEY
+ssl_min_protocol = TLSv1.2
+disable_plaintext_auth = yes
+auth_mechanisms = plain login
+mail_location = maildir:~/Maildir
+mail_privileged_group = vmail
+first_valid_uid = 5000
+passdb {
+  driver = passwd-file
+  args = scheme=SHA512-CRYPT username_format=%u $USERS
+}
+userdb {
+  driver = passwd-file
+  args = username_format=%u $USERS
+  default_fields = uid=vmail gid=vmail home=$VMAIL/%d/%n
+}
+service imap-login {
+  inet_listener imap {
+    port = 0
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+service lmtp {
+  unix_listener /var/spool/postfix/private/dovecot-lmtp {
+    mode = 0600
+    user = postfix
+    group = postfix
+  }
+}
+service auth {
+  unix_listener /var/spool/postfix/private/auth {
+    mode = 0660
+    user = postfix
+    group = postfix
+  }
+}
+namespace inbox {
+  inbox = yes
+  mailbox Drafts {
+    special_use = \\Drafts
+    auto = subscribe
+  }
+  mailbox Sent {
+    special_use = \\Sent
+    auto = subscribe
+  }
+  mailbox Junk {
+    special_use = \\Junk
+    auto = subscribe
+  }
+  mailbox Trash {
+    special_use = \\Trash
+    auto = subscribe
+  }
+}
+D
+  # the stock auth-system include would also accept Linux logins; turn it off
+  sed -i 's/^!include auth-system.conf.ext/#!include auth-system.conf.ext/' /etc/dovecot/conf.d/10-auth.conf
+
+  # --- fail2ban against password guessing ---
+  cat > /etc/fail2ban/jail.d/saitor-mail.conf <<J
+[postfix-sasl]
+enabled = true
+backend = systemd
+[dovecot]
+enabled = true
+backend = systemd
+J
+
+  # --- first mailbox: info ---
+  if ! grep -q "^info@$DOMAIN:" "$USERS"; then
+    echo "صندوق info@$DOMAIN ساخته می‌شود. یک رمز برایش بگذارید (برای ورود از گوشی):"
+    until setpass info; do :; done
+    maps
+  fi
+
+  doveconf -n >/tmp/saitor-dovecot.log 2>&1 || { bad "تنظیم dovecot خطا دارد:"; tail -5 /tmp/saitor-dovecot.log; exit 1; }
+  postfix check >/tmp/saitor-postfix.log 2>&1 || { bad "تنظیم postfix خطا دارد:"; tail -5 /tmp/saitor-postfix.log; exit 1; }
+  systemctl enable -q postfix dovecot fail2ban
+  systemctl restart dovecot postfix fail2ban
+  ok "سرور ایمیل روشن شد"
+
+  # --- Saitor server: send through the local postfix (no password needed) ---
+  if [ -f "$ENVF" ]; then
+    for kv in "MAIL_PROVIDER=smtp" "SMTP_HOST=127.0.0.1" "SMTP_PORT=2525" "SMTP_USER=" "SMTP_PASS=" \
+              "MAIL_FROM=سایتور <no-reply@$DOMAIN>" "MAIL_REPLY_TO=info@$DOMAIN"; do
+      k=${kv%%=*}; grep -v "^$k=" "$ENVF" > "$ENVF.tmp" || true
+      [ -n "${kv#*=}" ] && printf '%s\n' "$kv" >> "$ENVF.tmp"
+      mv "$ENVF.tmp" "$ENVF"
+    done
+    chown saitor:saitor "$ENVF"; chmod 600 "$ENVF"
+    systemctl restart saitor 2>/dev/null && ok "ایمیل‌های خودکار سایتور از no-reply@$DOMAIN فرستاده می‌شوند (پاسخ‌ها به info@)"
+  fi
+  dns
+  cat <<G
+ورود از گوشی (Gmail یا هر برنامه‌ی ایمیل ← حساب دیگر ← IMAP):
+  ایمیل و نام کاربری: info@$DOMAIN    رمز: همان که گذاشتید
+  دریافت: $HOST  درگاه 993  SSL
+  ارسال:  $HOST  درگاه 465  SSL   (یا 587 با STARTTLS)
+G
+}
+
+case "${1:-install}" in
+  install) install ;;
+  passwd|add) [ -n "${2:-}" ] || { echo "مثال: sudo saitor-mail $1 info"; exit 1; }
+     [ "$1" = add ] && grep -q "^$2@$DOMAIN:" "$USERS" 2>/dev/null && { bad "این صندوق هست؛ برای رمز: sudo saitor-mail passwd $2"; exit 1; }
+     setpass "$2" || exit 1
+     maps; systemctl reload postfix ;;
+  dns) dns ;;
+  status) status ;;
+  test) [ -n "${2:-}" ] || { echo "مثال: sudo saitor-mail test you@gmail.com"; exit 1; }
+     printf 'Subject: Saitor mail test\nFrom: info@%s\nTo: %s\n\nاین یک ایمیل آزمایشی از سرور سایتور است.\n' "$DOMAIN" "$2" | /usr/sbin/sendmail -f "info@$DOMAIN" "$2" \
+       && ok "فرستاده شد. چند ثانیه بعد: sudo saitor-mail status" ;;
+  *) sed -n 2,8p "$0" ;;
+esac
+SAITOR_MAIL_END
+chmod 755 /usr/local/bin/saitor-mail
 cat > /usr/local/bin/saitor-owner-reset <<'EOF'
 #!/bin/sh
 # Clears the owner panel's second password (authenticator), e.g. after changing phones.
@@ -537,6 +856,8 @@ echo "   sudo saitor-update          به‌روزرسانی به نسخه‌ی 
 echo "   sudo saitor-web             دوباره گرفتن SSL (وقتی دامنه‌ها درست شد)"
 echo "   sudo saitor-domains         عوض کردن دامنه‌ها"
 echo "   sudo saitor-set NAME        گذاشتن یک رمز یا تنظیم (مثلاً SMS_API_KEY، ZARINPAL_MERCHANT، BALE_BOT_TOKEN)"
+echo "   sudo saitor-mail            ایمیل info@ روی همین سرور (یک بار، دستی)"
+echo "   sudo saitor-owner-reset     پاک کردن رمز دوم پنل مالک (وقتی گوشی عوض شد)"
 echo " پشتیبان پایگاه داده هر شب در /var/backups/saitor"
 if [ "$NAT" = 1 ]; then
   echo

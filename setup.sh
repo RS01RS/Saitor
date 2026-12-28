@@ -555,17 +555,19 @@ setpass(){ # setpass user
 
 dns(){
   local dk
+  local inip; inip=$(dig +short A "$HOST" 2>/dev/null | grep -E '^[0-9.]+$' | head -1); inip=${SAITOR_MAIL_IP:-${inip:-$PUBIP}}
+  local spf="ip4:$inip"; [ "$PUBIP" != "$inip" ] && spf="$spf ip4:$PUBIP"
   dk=$(grep -o '"[^"]*"' "/etc/opendkim/keys/$DOMAIN/$SEL.txt" 2>/dev/null | tr -d '"\n')
   cat <<T
 
 ──── رکوردهای DNS در ابرآروان (دامنه‌ی $DOMAIN) ────
-1) نوع A     نام: mail          مقدار: $PUBIP     ← ابر نارنجی (پروکسی CDN) حتماً خاموش
+1) نوع A     نام: mail          مقدار: $inip     ← ابر نارنجی (پروکسی CDN) حتماً خاموش
 2) نوع MX    نام: @             مقدار: $HOST      اولویت: 10
-3) نوع TXT   نام: @             مقدار: v=spf1 ip4:$PUBIP mx ~all
+3) نوع TXT   نام: @             مقدار: v=spf1 $spf mx ~all
 4) نوع TXT   نام: $SEL._domainkey
    مقدار: $dk
 5) نوع TXT   نام: _dmarc        مقدار: v=DMARC1; p=none; rua=mailto:info@$DOMAIN
-و از ابر آراد: رکورد PTR آی‌پی $PUBIP = $HOST
+(ایمیل‌ها از $PUBIP بیرون می‌روند؛ PTR همین آی‌پی = $HOST)
 ────────────────────────────────────────────
 T
 }
@@ -576,9 +578,10 @@ status(){
   [ -f "$LE/fullchain.pem" ] && ok "گواهی SSL برای $HOST هست" || bad "گواهی SSL برای $HOST هنوز گرفته نشده"
   local a mx ptr
   a=$(dig +short A "$HOST" 2>/dev/null | xargs)
-  if [ "$a" = "$PUBIP" ]; then ok "رکورد A $HOST درست است"; else bad "رکورد A $HOST = '${a:-ندارد}' (باید $PUBIP باشد و پروکسی خاموش)"; fi
+  if [ -n "$a" ] && ! echo "$a" | grep -qE '^185\.143\.|^185\.215\.'; then ok "رکورد A $HOST = $a"; else bad "رکورد A $HOST = '${a:-ندارد}' (پروکسی ابرآروان باید خاموش باشد)"; fi
+  dig +short TXT "$DOMAIN" 2>/dev/null | grep -q "ip4:$PUBIP" && ok "SPF آی‌پی ارسال ($PUBIP) را دارد" || bad "SPF آی‌پی ارسال ($PUBIP) را ندارد"
   mx=$(dig +short MX "$DOMAIN" 2>/dev/null | xargs); [ -n "$mx" ] && ok "MX: $mx" || bad "رکورد MX ندارد"
-  ptr=$(dig +short -x "$PUBIP" 2>/dev/null | xargs); [ "$ptr" = "$HOST." ] && ok "PTR درست است" || bad "PTR = '${ptr:-ندارد}' (باید $HOST باشد؛ از ابر آراد بخواهید)"
+  ptr=$(dig +short -x "$PUBIP" 2>/dev/null | xargs); [ "$ptr" = "$HOST." ] && ok "PTR درست است" || bad "PTR آی‌پی $PUBIP = '${ptr:-ندارد}' (بدون آن جیمیل ممکن است اسپم کند)"
   echo "صف ارسال: $(postqueue -p 2>/dev/null | tail -1)"
   journalctl -u postfix@- -u dovecot --since "-1h" --no-pager 2>/dev/null | grep -iE "reject|error|warning|bounced|deferred" | grep -viE "pass" | tail -8
 }

@@ -346,7 +346,7 @@ HDR='proxy_set_header Host $host; proxy_set_header X-Forwarded-For $remote_addr;
 PROXY="location / { proxy_pass http://127.0.0.1:8080; $HDR proxy_read_timeout 330s; }"
 SSLP='ssl_protocols TLSv1.2 TLSv1.3; ssl_session_cache shared:SSL:10m; ssl_session_timeout 1d; add_header Strict-Transport-Security "max-age=31536000" always;'
 # The website is plain files; the health-check page, referral links and the API also answer on it.
-SITEB="root /var/www/saitor/site; index index.html; absolute_redirect off; error_page 404 /404.html; add_header X-Frame-Options SAMEORIGIN always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; gzip on; gzip_types text/css application/javascript application/json image/svg+xml application/xml text/xml text/plain; location = /index.html { if (\$request_uri ~ ^/index\\.html) { return 301 /; } } location ^~ /account { try_files \$uri \$uri/index.html /account/index.html; } location / { try_files \$uri \$uri/ \$uri.html =404; } location ~ ^/(r/|check|v1/|health) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /uploads/ { alias /var/www/saitor/uploads/; expires 30d; add_header X-Content-Type-Options nosniff always; add_header Content-Security-Policy \"default-src 'none'; style-src 'unsafe-inline'\" always; } location ^~ /download/ { return 404; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
+SITEB="root /var/www/saitor/site; index index.html; absolute_redirect off; error_page 404 /404.html; add_header X-Frame-Options SAMEORIGIN always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; gzip on; gzip_types text/css application/javascript application/json image/svg+xml application/xml text/xml text/plain; location = /index.html { if (\$request_uri ~ ^/index\\.html) { return 301 /; } } location ^~ /account { try_files \$uri \$uri/index.html /account/index.html; } location / { try_files \$uri \$uri/ \$uri.html =404; } location ~ ^/(r/|check|v1/|health|admin(/|$)) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /uploads/ { alias /var/www/saitor/uploads/; expires 30d; add_header X-Content-Type-Options nosniff always; add_header Content-Security-Policy \"default-src 'none'; style-src 'unsafe-inline'\" always; } location ^~ /download/ { return 404; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
 # CDN addresses we trust for the real client IP: ArvanCloud's published list (fetched when the
 # server can reach it), else the built-in copy. Extra ranges: SAITOR_CDN_IPS="1.2.3.0/24 ...".
 CDNF=/etc/nginx/conf.d/saitor-cdn.conf
@@ -866,6 +866,40 @@ esac
 SAITOR_MAIL_END
 chmod 755 /usr/local/bin/saitor-mail
 if [ -d /etc/dovecot ] && command -v postfix >/dev/null 2>&1; then /usr/local/bin/saitor-mail ensure-support >/dev/null 2>&1 || true; fi
+cat > /usr/local/bin/saitor-sms-template <<'EOF'
+#!/bin/sh
+# Saves the name of one approved SMS template in the panel (Kavenegar), one kind at a time.
+#   sudo saitor-sms-template                    shows what is set
+#   sudo saitor-sms-template cart saitor-cart   sets one kind (the others stay)
+#   sudo saitor-sms-template cart -             removes one kind
+# Kinds: cart  cart_off  tracking  winback  down
+[ "$(id -u)" = 0 ] || { echo "با sudo اجرا کنید"; exit 1; }
+F=/opt/saitor/.env; NODE=/opt/saitor/node/bin/node
+[ -f "$F" ] && [ -x "$NODE" ] || { echo "سایتور نصب نیست."; exit 1; }
+K="${1:-}"; V="${2:-}"
+if [ -n "$K" ]; then
+  case "$K" in cart|cart_off|tracking|winback|down) ;; *) echo "نوع پیامک یکی از این‌هاست: cart cart_off tracking winback down"; exit 1;; esac
+  [ -n "$V" ] || { echo "مثال: sudo saitor-sms-template $K saitor-$K"; exit 1; }
+  [ "$V" = "-" ] || printf '%s' "$V" | grep -Eq '^[A-Za-z0-9_.-]{1,60}$' || { echo "نام الگو فقط حرف انگلیسی، عدد، - و _ باشد."; exit 1; }
+fi
+SY_F="$F" SY_K="$K" SY_V="$V" "$NODE" -e '
+const fs = require("fs"); const f = process.env.SY_F, k = process.env.SY_K, v = process.env.SY_V;
+const lines = fs.readFileSync(f, "utf8").split("\n");
+const i = lines.findIndex((l) => l.startsWith("SMS_TEMPLATES="));
+let cur = {};
+if (i >= 0) { try { cur = JSON.parse(lines[i].slice(14).replace(/^\x27|\x27$/g, "")) || {}; } catch { cur = {}; } }
+if (k) {
+  if (v === "-") delete cur[k]; else cur[k] = v;
+  const line = "SMS_TEMPLATES=\x27" + JSON.stringify(cur) + "\x27";
+  if (i >= 0) lines[i] = line; else lines.splice(lines.length && lines[lines.length - 1] === "" ? lines.length - 1 : lines.length, 0, line);
+  fs.writeFileSync(f + ".tmp", lines.join("\n")); fs.renameSync(f + ".tmp", f);
+}
+const names = { cart: "سبد خرید رها شده", cart_off: "سبد خرید با کد تخفیف", tracking: "کد رهگیری", winback: "مشتری قدیمی", down: "از کار افتادن سایت" };
+for (const n of Object.keys(names)) console.log((cur[n] ? "✔ " : "✘ ") + n.padEnd(9) + " " + (cur[n] || "-") + "   (" + names[n] + ")");
+' || exit 1
+if [ -n "$K" ]; then chown saitor:saitor "$F"; chmod 600 "$F"; systemctl restart saitor && echo "ذخیره شد و سرور دوباره روشن شد."; fi
+EOF
+chmod 755 /usr/local/bin/saitor-sms-template
 cat > /usr/local/bin/saitor-owner-reset <<'EOF'
 #!/bin/sh
 # Clears the owner panel's second password (authenticator), e.g. after changing phones.
@@ -903,6 +937,7 @@ echo "   sudo saitor-domains         عوض کردن دامنه‌ها"
 echo "   sudo saitor-set NAME        گذاشتن یک رمز یا تنظیم (مثلاً SMS_API_KEY، ZARINPAL_MERCHANT، BALE_BOT_TOKEN)"
 echo "   sudo saitor-mail            ایمیل info@ روی همین سرور (یک بار، دستی)"
 echo "   sudo saitor-owner-reset     پاک کردن رمز دوم پنل مالک (وقتی گوشی عوض شد)"
+echo "   sudo saitor-sms-template    ثبت نام الگوهای پیامک تأییدشده، یکی‌یکی"
 echo " پشتیبان پایگاه داده هر شب در /var/backups/saitor"
 if [ "$NAT" = 1 ]; then
   echo

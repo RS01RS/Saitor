@@ -195,6 +195,8 @@ chmod 750 "$APP"
 
 # ---------- 5. service ----------
 say "۵/۷ راه‌اندازی سرویس"
+# private address of the owner web panel (never in the repo or the package; Reza 2026-12-28)
+grep -q '^ADMIN_PATH=' "$ENVF" || printf 'ADMIN_PATH=%s\n' "$(openssl rand -hex 20)" >> "$ENVF"
 cat > /etc/systemd/system/saitor.service <<EOF
 [Unit]
 Description=Saitor server
@@ -346,7 +348,7 @@ HDR='proxy_set_header Host $host; proxy_set_header X-Forwarded-For $remote_addr;
 PROXY="location / { proxy_pass http://127.0.0.1:8080; $HDR proxy_read_timeout 330s; }"
 SSLP='ssl_protocols TLSv1.2 TLSv1.3; ssl_session_cache shared:SSL:10m; ssl_session_timeout 1d; add_header Strict-Transport-Security "max-age=31536000" always;'
 # The website is plain files; the health-check page, referral links and the API also answer on it.
-SITEB="root /var/www/saitor/site; index index.html; absolute_redirect off; error_page 404 /404.html; add_header X-Frame-Options SAMEORIGIN always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; gzip on; gzip_types text/css application/javascript application/json image/svg+xml application/xml text/xml text/plain; location = /index.html { if (\$request_uri ~ ^/index\\.html) { return 301 /; } } location ^~ /account { try_files \$uri \$uri/index.html /account/index.html; } location / { try_files \$uri \$uri/ \$uri.html =404; } location ~ ^/(r/|check|v1/|health|admin(/|$)) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /uploads/ { alias /var/www/saitor/uploads/; expires 30d; add_header X-Content-Type-Options nosniff always; add_header Content-Security-Policy \"default-src 'none'; style-src 'unsafe-inline'\" always; } location ^~ /download/ { return 404; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
+SITEB="root /var/www/saitor/site; index index.html; absolute_redirect off; error_page 404 /404.html; add_header X-Frame-Options SAMEORIGIN always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; gzip on; gzip_types text/css application/javascript application/json image/svg+xml application/xml text/xml text/plain; location = /index.html { if (\$request_uri ~ ^/index\\.html) { return 301 /; } } location ^~ /account { try_files \$uri \$uri/index.html /account/index.html; } location / { try_files \$uri \$uri/ \$uri.html =404; } location ~ ^/(r/|check|v1/|health) { proxy_pass http://127.0.0.1:8080; $HDR } location ^~ /uploads/ { alias /var/www/saitor/uploads/; expires 30d; add_header X-Content-Type-Options nosniff always; add_header Content-Security-Policy \"default-src 'none'; style-src 'unsafe-inline'\" always; } location ^~ /download/ { return 404; } location ~* \.(css|js|png|jpg|jpeg|webp|avif|svg|woff2?|ico)\$ { expires 30d; access_log off; }"
 # CDN addresses we trust for the real client IP: ArvanCloud's published list (fetched when the
 # server can reach it), else the built-in copy. Extra ranges: SAITOR_CDN_IPS="1.2.3.0/24 ...".
 CDNF=/etc/nginx/conf.d/saitor-cdn.conf
@@ -900,6 +902,23 @@ for (const n of Object.keys(names)) console.log((cur[n] ? "✔ " : "✘ ") + n.p
 if [ -n "$K" ]; then chown saitor:saitor "$F"; chmod 600 "$F"; systemctl restart saitor && echo "ذخیره شد و سرور دوباره روشن شد."; fi
 EOF
 chmod 755 /usr/local/bin/saitor-sms-template
+cat > /usr/local/bin/saitor-admin-url <<'EOF'
+#!/bin/sh
+# Shows the private address of the owner web panel.  --new makes a new one (the old stops working).
+[ "$(id -u)" = 0 ] || { echo "با sudo اجرا کنید"; exit 1; }
+F=/opt/saitor/.env
+if [ "${1:-}" = "--new" ]; then
+  grep -v '^ADMIN_PATH=' "$F" > "$F.tmp"; printf 'ADMIN_PATH=%s\n' "$(openssl rand -hex 20)" >> "$F.tmp"
+  mv "$F.tmp" "$F"; chown saitor:saitor "$F"; chmod 600 "$F"; systemctl restart saitor
+  echo "آدرس تازه ساخته شد؛ آدرس قبلی دیگر کار نمی‌کند."
+fi
+K=$(grep '^ADMIN_PATH=' "$F" | cut -d= -f2-)
+D=$(grep '^SITE_DOMAIN=' "$F" | cut -d= -f2-); [ -n "$D" ] || D=$(grep '^PUBLIC_URL=' "$F" | cut -d= -f2- | sed 's#^https\?://##; s#/.*##')
+[ -n "$K" ] || { echo "آدرس پنل ساخته نشده؛ یک بار sudo saitor-update بزنید."; exit 1; }
+echo "آدرس خصوصی پنل مدیریت (به کسی ندهید):"
+echo "  https://$D/v1/p/$K/"
+EOF
+chmod 755 /usr/local/bin/saitor-admin-url
 cat > /usr/local/bin/saitor-owner-reset <<'EOF'
 #!/bin/sh
 # Clears the owner panel's second password (authenticator), e.g. after changing phones.
@@ -938,6 +957,9 @@ echo "   sudo saitor-set NAME        گذاشتن یک رمز یا تنظیم (�
 echo "   sudo saitor-mail            ایمیل info@ روی همین سرور (یک بار، دستی)"
 echo "   sudo saitor-owner-reset     پاک کردن رمز دوم پنل مالک (وقتی گوشی عوض شد)"
 echo "   sudo saitor-sms-template    ثبت نام الگوهای پیامک تأییدشده، یکی‌یکی"
+echo "   sudo saitor-admin-url       آدرس خصوصی پنل مدیریت (‎--new برای عوض کردن)"
+echo
+/usr/local/bin/saitor-admin-url 2>/dev/null || true
 echo " پشتیبان پایگاه داده هر شب در /var/backups/saitor"
 if [ "$NAT" = 1 ]; then
   echo

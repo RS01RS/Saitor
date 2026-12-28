@@ -782,6 +782,10 @@ J
 
   doveconf -n >/tmp/saitor-dovecot.log 2>&1 || { bad "تنظیم dovecot خطا دارد:"; tail -5 /tmp/saitor-dovecot.log; exit 1; }
   postfix check >/tmp/saitor-postfix.log 2>&1 || { bad "تنظیم postfix خطا دارد:"; tail -5 /tmp/saitor-postfix.log; exit 1; }
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    for p in 25 465 587 993; do ufw allow "$p/tcp" >/dev/null; done
+    ok "درگاه‌های 25، 465، 587 و 993 در فایروال خود سرور (ufw) باز شد"
+  fi
   systemctl enable -q postfix dovecot fail2ban
   systemctl restart dovecot postfix fail2ban
   ok "سرور ایمیل روشن شد"

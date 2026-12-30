@@ -15,7 +15,11 @@ REF="${SAITOR_REF:-}"
 # Use the exact latest commit: jsDelivr caches @main for hours, but @<commit> is always fresh.
 if [ -z "$REF" ]; then
   REF=$(curl -fs -m 8 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null | grep -oE '^[0-9a-f]{40}$' || true)
-  [ -n "$REF" ] || REF=main
+  if [ -z "$REF" ]; then
+    REF=main
+    # GitHub not reachable: ask jsDelivr to refresh its copy of @main first (public, harmless)
+    for f in setup.sh dist/manifest.txt; do curl -fs -m 10 "https://purge.jsdelivr.net/gh/$REPO@main/$f" >/dev/null 2>&1 || true; done
+  fi
 fi
 MIRRORS=("https://cdn.jsdelivr.net/gh/$REPO@$REF" "https://fastly.jsdelivr.net/gh/$REPO@$REF" "https://raw.githubusercontent.com/$REPO/$REF")
 [ -n "${SAITOR_BASE:-}" ] && MIRRORS=("$SAITOR_BASE") # testing / own mirror
@@ -115,6 +119,18 @@ fetch(){ # fetch <path> <out>
 }
 fetch "dist/manifest.txt" "$TMP/manifest.txt" || die "دریافت بسته انجام نشد. اینترنت سرور را بررسی کنید و دوباره اجرا کنید."
 VERSION=$(awk '$1=="version"{print $2}' "$TMP/manifest.txt")
+[ -n "$VERSION" ] || die "فایل فهرست بسته درست نیست. دوباره اجرا کنید."
+# Say which version was found, and never quietly reinstall the same or an older one
+OLDV=$(sed -n 's/.*"version": *"\([0-9][0-9.]*\)".*/\1/p' "$APP/server/package.json" 2>/dev/null | head -1 || true)
+echo "   نسخه‌ی پیدا شده در مخزن: $VERSION${OLDV:+   ·   نصب‌شده روی این سرور: $OLDV}"
+if [ "$UPDATE" = 1 ] && [ -n "$OLDV" ] && [ "${SAITOR_SAME_OK:-0}" != 1 ]; then
+  if [ "$VERSION" = "$OLDV" ] || [ "$(printf '%s\n%s\n' "$VERSION" "$OLDV" | sort -V | tail -1)" = "$OLDV" ]; then
+    warn "نسخه‌ی تازه‌تری پیدا نشد (روی سرور $OLDV است و در مخزن $VERSION)."
+    [ "$REF" = main ] && warn "آخرین نسخه از گیت‌هاب پرسیده نشد و ممکن است حافظه‌ی CDN قدیمی باشد. چند دقیقه بعد دوباره بزنید."
+    A=$(ask "همین نسخه دوباره نصب شود؟ (y = بله، Enter = نه)" n)
+    case "$A" in y|Y|yes|بله) ;; *) echo "چیزی عوض نشد."; exit 0;; esac
+  fi
+fi
 : > "$TMP/pkg.enc"
 while read -r kind name sum; do
   [ "$kind" = part ] || continue
@@ -492,7 +508,10 @@ cat > /usr/local/bin/saitor-update <<'EOF'
 #!/bin/sh
 # Update to the newest version. Asks GitHub for the latest commit so a stale CDN cache can't serve an old installer.
 REPO=RS01RS/saitor
-SHA=$(curl -fs -m 8 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null | grep -oE '^[0-9a-f]{40}$' || true)
+# sudo saitor-update <commit>  installs exactly that commit (when GitHub itself can't be reached)
+SHA=$(printf '%s' "${1:-}" | grep -oE '^[0-9a-f]{40}$' || true)
+[ -n "$SHA" ] || SHA=$(curl -fs -m 8 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null | grep -oE '^[0-9a-f]{40}$' || true)
+[ -n "$SHA" ] || { echo "گیت‌هاب در دسترس نبود؛ نسخه‌ی روی CDN استفاده می‌شود."; for f in setup.sh dist/manifest.txt; do curl -fs -m 10 "https://purge.jsdelivr.net/gh/$REPO@main/$f" >/dev/null 2>&1 || true; done; }
 for u in ${SHA:+https://cdn.jsdelivr.net/gh/$REPO@$SHA/setup.sh https://fastly.jsdelivr.net/gh/$REPO@$SHA/setup.sh https://raw.githubusercontent.com/$REPO/$SHA/setup.sh} https://raw.githubusercontent.com/$REPO/main/setup.sh https://cdn.jsdelivr.net/gh/$REPO@main/setup.sh; do
   S=$(curl -fsSL -m 60 "$u" 2>/dev/null) && [ -n "$S" ] && { printf '%s\n' "$S" | sudo SAITOR_REF="${SHA:-}" bash; exit $?; }
 done

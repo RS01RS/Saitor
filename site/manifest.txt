@@ -1,3 +1,3 @@
-version 1.22
-file saitor-site.zip de8b87026664ee6543644ef609b4851279d169c3bc131ac8d739c87d2e62e936
-file site-src.zip 7c01dba1c6eef5db7bd98ce347c656f7ebb82d7f08eceb9fcea1ad7bba696e64
+version 1.24
+file saitor-site.zip 53b7267555df34e8adb23f41bbca70eea1026710b8d1ec1b834a530e2d404c96
+file site-src.zip ecc349d5665d1d8d01a2241534c62459d03905912dae661cac52d05cbe21ff9a

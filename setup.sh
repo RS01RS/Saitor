@@ -18,7 +18,8 @@ if [ -z "$REF" ]; then
   if [ -z "$REF" ]; then
     REF=main
     # GitHub not reachable: ask jsDelivr to refresh its copy of @main first (public, harmless)
-    for f in setup.sh dist/manifest.txt; do curl -fs -m 10 "https://purge.jsdelivr.net/gh/$REPO@main/$f" >/dev/null 2>&1 || true; done
+    for f in dist/manifest.txt dist/saitor.part00 dist/saitor.part01 dist/saitor.part02 dist/saitor.part03 dist/saitor.part04; do curl -fs -m 10 "https://purge.jsdelivr.net/gh/$REPO@main/$f" >/dev/null 2>&1 || true; done
+    sleep 10
   fi
 fi
 MIRRORS=("https://cdn.jsdelivr.net/gh/$REPO@$REF" "https://fastly.jsdelivr.net/gh/$REPO@$REF" "https://raw.githubusercontent.com/$REPO/$REF")
@@ -511,7 +512,7 @@ REPO=RS01RS/saitor
 # sudo saitor-update <commit>  installs exactly that commit (when GitHub itself can't be reached)
 SHA=$(printf '%s' "${1:-}" | grep -oE '^[0-9a-f]{40}$' || true)
 [ -n "$SHA" ] || SHA=$(curl -fs -m 8 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null | grep -oE '^[0-9a-f]{40}$' || true)
-[ -n "$SHA" ] || { echo "گیت‌هاب در دسترس نبود؛ نسخه‌ی روی CDN استفاده می‌شود."; for f in setup.sh dist/manifest.txt; do curl -fs -m 10 "https://purge.jsdelivr.net/gh/$REPO@main/$f" >/dev/null 2>&1 || true; done; }
+[ -n "$SHA" ] || { echo "گیت‌هاب در دسترس نبود؛ نسخه‌ی روی CDN استفاده می‌شود."; for f in setup.sh dist/manifest.txt; do curl -fs -m 10 "https://purge.jsdelivr.net/gh/$REPO@main/$f" >/dev/null 2>&1 || true; done; sleep 15; }
 for u in ${SHA:+https://cdn.jsdelivr.net/gh/$REPO@$SHA/setup.sh https://fastly.jsdelivr.net/gh/$REPO@$SHA/setup.sh https://raw.githubusercontent.com/$REPO/$SHA/setup.sh} https://raw.githubusercontent.com/$REPO/main/setup.sh https://cdn.jsdelivr.net/gh/$REPO@main/setup.sh; do
   S=$(curl -fsSL -m 60 "$u" 2>/dev/null) && [ -n "$S" ] && { printf '%s\n' "$S" | sudo SAITOR_REF="${SHA:-}" bash; exit $?; }
 done

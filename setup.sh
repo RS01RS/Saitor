@@ -939,6 +939,31 @@ echo "آدرس خصوصی پنل مدیریت (به کسی ندهید):"
 echo "  https://$D/v1/p/$K/"
 EOF
 chmod 755 /usr/local/bin/saitor-admin-url
+cat > /usr/local/bin/saitor-model <<'EOF'
+#!/bin/sh
+# On-device AI model files hosted on this server (inside Iran), so customers can download them
+# during an international outage, with resume. Each file costs disk and download traffic.
+#   sudo saitor-model list            files here and their size
+#   sudo saitor-model get <id> [url]  fetch one (resumes; checks SHA-256), e.g. gemma-4-e2b
+#   sudo saitor-model remove <id>
+[ "$(id -u)" = 0 ] || { echo "با sudo اجرا کنید"; exit 1; }
+D=/opt/saitor/data/models; mkdir -p "$D"; chown saitor:saitor "$D"
+NODE=/opt/saitor/node/bin/node
+info() { cd /opt/saitor/server && "$NODE" -e 'import("./src/ai-models.js").then(m=>{const l=m.modelList();const x=l.find(y=>y.id===process.argv[1])||m.KNOWN[process.argv[1]];if(!x){console.log("");return}console.log([x.url||x.file,x.sha256,x.size].join(" "))})' "$1"; }
+case "${1:-list}" in
+  list) ls -la "$D"; df -h "$D" | tail -1 ;;
+  get)
+    [ -n "$2" ] || { echo "نام مدل را بدهید، مثلاً: sudo saitor-model get gemma-4-e2b"; exit 1; }
+    set -- "$2" "${3:-}"; I=$(info "$1"); U=${2:-$(echo "$I" | cut -d' ' -f1)}; H=$(echo "$I" | cut -d' ' -f2)
+    [ -n "$U" ] || { echo "این مدل شناخته نشد."; exit 1; }
+    echo "دانلود $1 ..."; curl -fL --retry 20 --retry-delay 5 -C - -o "$D/$1.litertlm.part" "$U" || { echo "دانلود کامل نشد؛ دوباره بزنید تا ادامه دهد."; exit 1; }
+    if [ -n "$H" ] && [ "$(sha256sum "$D/$1.litertlm.part" | cut -d' ' -f1)" != "$H" ]; then echo "فایل سالم نیست (SHA-256)."; rm -f "$D/$1.litertlm.part"; exit 1; fi
+    mv "$D/$1.litertlm.part" "$D/$1.litertlm"; chown saitor:saitor "$D/$1.litertlm"; echo "آماده شد. از این به بعد مشتری‌ها $1 را از همین سرور دانلود می‌کنند." ;;
+  remove) rm -f "$D/$2.litertlm" "$D/$2.litertlm.part"; echo "پاک شد." ;;
+  *) echo "list | get <id> | remove <id>" ;;
+esac
+EOF
+chmod 755 /usr/local/bin/saitor-model
 cat > /usr/local/bin/saitor-owner-reset <<'EOF'
 #!/bin/sh
 # Clears the owner panel's second password (authenticator), e.g. after changing phones.
